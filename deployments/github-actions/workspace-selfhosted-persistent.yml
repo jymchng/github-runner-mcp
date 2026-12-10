@@ -1,0 +1,137 @@
+name: workspace-selfhosted-persistent
+
+# Workspace mode B: a PERSISTENT self-hosted runner on a machine you control.
+#
+# After bootstrap, execution ownership transfers to the workspace supervisor,
+# which runs OUTSIDE the runner process tree (systemd when available, detached
+# otherwise). The workflow job may then end; the workspace keeps serving. The
+# runner itself keeps polling GitHub for new jobs; the workspace is
+# independent of it.
+#
+# Requirements: a self-hosted runner registered with label
+# `workspace-capable` on a machine with Go 1.27+ (or prebuilt binary), and
+# outbound 443. See deployments/scripts/bootstrap.sh for a standalone path.
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace_root:
+        description: Absolute workspace directory on the runner host
+        required: false
+        default: /opt/agent-workspace
+      expires_after:
+        description: Workspace lifetime (Go duration, e.g. 24h)
+        required: false
+        default: "24h"
+      tunnel:
+        description: cloudflared | tailscale | ngrok | direct
+        required: false
+        default: "cloudflared"
+      tunnel_token_secret:
+        description: Name of the secret holding a Tailscale/ngrok token (optional)
+        required: false
+        default: ""
+
+jobs:
+  workspace:
+    runs-on: [self-hosted, workspace-capable]
+    timeout-minutes: 60
+    env:
+      WS_ROOT: ${{ inputs.workspace_root }}
+    steps:
+      - name: Checkout project sources
+        uses: actions/checkout@v4
+
+      - name: Build workspace-mcp
+        run: |
+          set -euo pipefail
+          go version || { echo "Go 1.27+ required on the runner host"; exit 1; }
+          go build -trimpath -ldflags "-s -w -X main.version=v0.1.0-selfhosted" \
+            -o "$HOME/bin/workspace-mcp" ./cmd/workspace-mcp
+
+      - name: Initialize workspace
+        run: |
+          set -euo pipefail
+          mkdir -p "$WS_ROOT/.workspace"
+          TOKEN=$(openssl rand -hex 32)
+          cat > "$WS_ROOT/.workspace/config.json" <<EOF
+          {
+            "workspace_id": "ws-self-${RUNNER_NAME:-$HOSTNAME}",
+            "workspace_root": "$WS_ROOT",
+            "state_dir": "$WS_ROOT/.workspace",
+            "runner_type": "self-hosted-persistent",
+            "runner_id": "${RUNNER_NAME:-unknown}",
+            "listen_addr": "127.0.0.1:8080",
+            "admin_addr": "127.0.0.1:9100",
+            "auth_token": "$TOKEN",
+            "tunnel": "${{ inputs.tunnel }}",
+            "expires_after": "${{ inputs.expires_after }}",
+            "log_level": "info"
+          }
+          EOF
+          chmod 600 "$WS_ROOT/.workspace/config.json"
+          echo "WSMCP_CONFIG=$WS_ROOT/.workspace/config.json" >> "$GITHUB_ENV"
+          # Tunnel token, if any, travels via secrets - never echoed.
+          if [ -n "${{ inputs.tunnel_token_secret }}" ]; then
+            echo "WSMCP_TUNNEL_TOKEN=${{ secrets[inputs.tunnel_token_secret] }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Start supervisor under systemd (falls back to detached)
+        run: |
+          set -euo pipefail
+          BIN="$HOME/bin/workspace-mcp"
+          if command -v systemctl > /dev/null && [ "$(ps -p 1 -o comm=)" = "systemd" ]; then
+            sudo tee /etc/systemd/system/workspace-supervisor.service > /dev/null <<EOF
+          [Unit]
+          Description=github-runner-mcp workspace supervisor
+          After=network-online.target
+
+          [Service]
+          User=$USER
+          Environment=WSMCP_CONFIG=$WS_ROOT/.workspace/config.json
+          ExecStart=$BIN supervisor
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+            sudo systemctl daemon-reload
+            sudo systemctl restart workspace-supervisor.service
+            echo "supervisor installed as systemd service (survives workflow end)"
+          else
+            setsid nohup "$BIN" supervisor > "$WS_ROOT/.workspace/supervisor.log" 2>&1 &
+            echo "supervisor detached (survives workflow end; not reboot-safe)"
+          fi
+
+      - name: Wait for endpoint and publish descriptor
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:8080/healthz" > /dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          DESCRIPTOR=$(workspace-mcp describe 2>/dev/null || cat "$WS_ROOT/.workspace/workspace.json")
+          {
+            echo "## Workspace ready (persistent self-hosted)"
+            echo ""
+            echo '```json'
+            echo "$DESCRIPTOR"
+            echo '```'
+            echo ""
+            echo "Bearer token: read \`${WS_ROOT}/.workspace/config.json\` on the runner host."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify workspace independent of workflow (optional probe)
+        # Demonstrate ownership transfer: kill this job's ability to matter -
+        # the supervisor keeps running. State check only; do NOT stop it here.
+        run: |
+          curl -fsS "http://127.0.0.1:9100/state"
+          echo ""
+          echo "Workspace is live and owned by the supervisor, not this workflow."
+
+      - name: Cleanup artifacts (workspace keeps running)
+        if: always()
+        run: |
+          rm -f descriptor.json
+          echo "job finished; workspace remains up until expiry or workspace-mcp shutdown"

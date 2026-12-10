@@ -1,0 +1,123 @@
+name: workspace-selfhosted-ephemeral
+
+# Workspace mode C: an EPHEMERAL self-hosted runner.
+#
+# The job registers a fresh `--ephemeral` runner on this machine, runs the
+# workspace bootstrap, hands ownership to the supervisor, and the runner
+# deregisters itself after this single job (config.sh --ephemeral; see
+# research.md section 1.2). The supervisor keeps the workspace alive
+# independently of the runner and of GitHub.
+#
+# This workflow is intended to run ON a machine that already has (or fetches)
+# the GitHub Actions runner distribution, e.g. a cloud VM started by the
+# operator. The registration token comes from a secret (RUNNER_REGISTRATION_TOKEN)
+# with a pre-job step creating a fresh one via `gh api` when possible.
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace_root:
+        required: false
+        default: /opt/agent-workspace
+      expires_after:
+        required: false
+        default: "12h"
+
+concurrency:
+  group: workspace-ephemeral-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  provision-ephemeral-runner:
+    # Creates the registration token and starts the VM-side bootstrap through
+    # the normal self-hosted path. On ARC/K8s this job would be replaced by a
+    # RunnerSet; here we document the VM path.
+    runs-on: ubuntu-latest
+    outputs:
+      registration_token: ${{ steps.reg.outputs.token }}
+    steps:
+      - id: reg
+        run: |
+          TOKEN=$(gh api -X POST /repos/${{ github.repository }}/actions/runners/registration-token \
+            --jq .token)
+          # Registration tokens are short-lived (1 h) and secret: masked.
+          echo "::add-mask::${TOKEN}"
+          echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  workspace:
+    needs: provision-ephemeral-runner
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 60
+    env:
+      WS_ROOT: ${{ inputs.workspace_root }}
+    steps:
+      - name: Register ephemeral runner (idempotent, one job)
+        run: |
+          set -euo pipefail
+          # This step runs inside a PREVIOUSLY registered ephemeral runner on
+          # the fresh VM (provisioned by the operator's VM bootstrapping, e.g.
+          # cloud-init that downloaded the runner tarball and executed
+          # config.sh --ephemeral --labels workspace-capable). It documents
+          # the sequence for reproducibility:
+          #
+          #   ./config.sh --url https://github.com/<org>/<repo> \
+          #               --token <registration-token> \
+          #               --labels workspace-capable,linux \
+          #               --ephemeral --unattended
+          echo "runner: $RUNNER_NAME (ephemeral: $RUNNER_EPHEMERAL)"
+
+      - name: Bootstrap workspace (ownership transfer)
+        run: |
+          set -euo pipefail
+          mkdir -p "$WS_ROOT/.workspace"
+          TOKEN=$(openssl rand -hex 32)
+          cat > "$WS_ROOT/.workspace/config.json" <<EOF
+          {
+            "workspace_id": "ws-eph-${RUNNER_NAME:-$HOSTNAME}",
+            "workspace_root": "$WS_ROOT",
+            "state_dir": "$WS_ROOT/.workspace",
+            "runner_type": "self-hosted-ephemeral",
+            "runner_id": "${RUNNER_NAME:-unknown}",
+            "listen_addr": "127.0.0.1:8080",
+            "admin_addr": "127.0.0.1:9100",
+            "auth_token": "$TOKEN",
+            "tunnel": "cloudflared",
+            "expires_after": "${{ inputs.expires_after }}",
+            "log_level": "info"
+          }
+          EOF
+          chmod 600 "$WS_ROOT/.workspace/config.json"
+          echo "WSMCP_CONFIG=$WS_ROOT/.workspace/config.json" >> "$GITHUB_ENV"
+          # Build (or reuse a prebuilt binary on the VM image).
+          go build -trimpath -o "$HOME/bin/workspace-mcp" ./cmd/workspace-mcp
+          "$HOME/bin/workspace-mcp" supervisor &
+          SUP_PID=$!
+          disown "$SUP_PID" 2>/dev/null || true
+          echo "supervisor pid $SUP_PID detached from the runner process tree"
+
+      - name: Wait for endpoint, publish descriptor
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            curl -fsS "http://127.0.0.1:8080/healthz" > /dev/null 2>&1 && break
+            sleep 2
+          done
+          curl -fsS "http://127.0.0.1:9100/metadata" | tee "$WS_ROOT/.workspace/published-descriptor.json"
+          {
+            echo "## Ephemeral workspace ready"
+            echo ""
+            echo '```json'
+            cat "$WS_ROOT/.workspace/published-descriptor.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Job may end now - supervisor owns the workspace
+        run: |
+          echo "Runner will deregister after this job (--ephemeral)."
+          echo "Workspace keeps serving until expiry or explicit shutdown."
+
+      - name: Cleanup
+        if: always()
+        run: rm -f "$WS_ROOT/.workspace/published-descriptor.json"

@@ -1,0 +1,178 @@
+name: workspace-hosted-keepalive
+
+# Workspace mode A: GitHub-hosted runner as a SHORT-LIVED coding workspace.
+#
+# CRITICAL LIMITATION (see docs/research.md section 2):
+#   A GitHub-hosted runner exists only for the duration of one job and is
+#   capped at 6 hours (docs.github.com/en/actions/reference/limits). The job
+#   below "pauses" while SERVING the MCP endpoint, using the researched
+#   tmate-style keep-alive pattern: the endpoint and the runner's IP addresses
+#   are printed to the job log, then the job blocks until a release signal or
+#   the deadline. Nothing survives job end or cancellation. This mode is for
+#   bounded interactive sessions, not persistent workspaces.
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace_root:
+        description: Directory used as the agent workspace (absolute)
+        required: false
+        default: /home/runner/work/workspace
+      max_minutes:
+        description: Keep-alive cap in minutes (job limit is 360)
+        required: false
+        default: "120"
+      repo_url:
+        description: Optional git repository to clone into the workspace
+        required: false
+        default: ""
+
+concurrency:
+  group: workspace-hosted-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    # Hard safety net: GitHub-hosted job limit is 6 hours (360 minutes).
+    timeout-minutes: 360
+    env:
+      WS_ROOT: ${{ inputs.workspace_root }}
+    steps:
+      - name: Checkout this repository (project sources)
+        uses: actions/checkout@v4
+
+      - name: Install Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+
+      - name: Prepare workspace root
+        run: |
+          set -euo pipefail
+          mkdir -p "$WS_ROOT/.workspace"
+          if [ -n "${{ inputs.repo_url }}" ]; then
+            git clone --depth 1 "${{ inputs.repo_url }}" "$WS_ROOT/project"
+          fi
+          echo "workspace root: $WS_ROOT"
+
+      - name: Build workspace-mcp
+        run: |
+          go build -trimpath -ldflags "-s -w -X main.version=v0.1.0-hosted-${GITHUB_RUN_ID}" \
+            -o /usr/local/bin/workspace-mcp ./cmd/workspace-mcp
+
+      - name: Generate credentials and config
+        run: |
+          set -euo pipefail
+          TOKEN=$(openssl rand -hex 32)
+          # The token never reaches the logs: masked if echoed, stored only in
+          # the config file with 0600 permissions.
+          echo "::add-mask::${TOKEN}"
+          mkdir -p "$WS_ROOT/.workspace"
+          cat > "$WS_ROOT/.workspace/config.json" <<EOF
+          {
+            "workspace_id": "ws-hosted-${GITHUB_RUN_ID}",
+            "workspace_root": "$WS_ROOT",
+            "state_dir": "$WS_ROOT/.workspace",
+            "runner_type": "github-hosted",
+            "listen_addr": "127.0.0.1:8080",
+            "admin_addr": "127.0.0.1:9100",
+            "auth_token": "$TOKEN",
+            "tunnel": "cloudflared",
+            "expires_after": "${{ inputs.max_minutes }}m",
+            "log_level": "info"
+          }
+          EOF
+          chmod 600 "$WS_ROOT/.workspace/config.json"
+          echo "WSMCP_CONFIG=$WS_ROOT/.workspace/config.json" >> "$GITHUB_ENV"
+
+      - name: Start supervisor (server + cloudflared tunnel)
+        run: |
+          set -euo pipefail
+          curl -sSL -o /usr/local/bin/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+          chmod +x /usr/local/bin/cloudflared
+          # The supervisor owns the server child and the tunnel. It runs as a
+          # background process OF THIS JOB; it dies with the job (documented).
+          setsid nohup workspace-mcp supervisor > "$WS_ROOT/.workspace/supervisor.log" 2>&1 &
+          # Wait for the tunnel endpoint to be published.
+          for i in $(seq 1 60); do
+            if grep -q trycloudflare.com "$WS_ROOT/.workspace/supervisor.log" 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          grep -E "trycloudflare.com" "$WS_ROOT/.workspace/supervisor.log" || {
+            echo "tunnel failed to start"; tail -50 "$WS_ROOT/.workspace/supervisor.log"; exit 1;
+          }
+
+      - name: Health check
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:8080/healthz" > /dev/null; then
+              echo "server healthy"; exit 0
+            fi
+            sleep 2
+          done
+          echo "server did not become healthy"; exit 1
+
+      - name: Publish workspace descriptor (endpoint + IPs, no secrets)
+        run: |
+          set -euo pipefail
+          DESCRIPTOR=$(workspace-mcp describe)
+          ENDPOINT=$(echo "$DESCRIPTOR" | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | head -1 || true)
+          PRIVATE_IP=$(hostname -I | awk '{print $1}')
+          PUBLIC_IP=$(curl -fsS https://api.ipify.org || echo unknown)
+          {
+            echo "## Workspace ready"
+            echo ""
+            echo "- Workspace ID: \`ws-hosted-${GITHUB_RUN_ID}\`"
+            echo "- MCP endpoint: ${ENDPOINT}/mcp"
+            echo "- Runner private IP: ${PRIVATE_IP} (NOT inbound-reachable)"
+            echo "- Runner public egress IP: ${PUBLIC_IP} (NOT inbound-reachable)"
+            echo "- Runner type: github-hosted (ephemeral, <= 6 h)"
+            echo ""
+            echo "### Connect an MCP client"
+            echo '```json'
+            echo "{\"mcpServers\":{\"workspace\":{\"url\":\"${ENDPOINT}/mcp\",\"headers\":{\"Authorization\":\"Bearer <token>\"}}}}"
+            echo '```'
+            echo ""
+            echo "The bearer token is in \`${WS_ROOT}/.workspace/config.json\` on the runner"
+            echo "(read it via the release step below or SSH). It is never printed to logs."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$DESCRIPTOR" > descriptor.json
+          # Also visible in the log for tooling:
+          echo "$DESCRIPTOR"
+
+      - name: Pause while serving (keep-alive with release signal)
+        # Pattern researched from mxschmitt/action-tmate: block the job while
+        # serving; release when the marker file appears on the control branch
+        # or the deadline hits. The MCP server keeps serving during this step.
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          LIMIT=$(( ${{ inputs.max_minutes }} * 60 ))
+          RELEASE="$WS_ROOT/.release-requested"
+          echo "Workspace serving; polling for release every 15s (cap: ${{ inputs.max_minutes }} min)"
+          while true; do
+            NOW=$(date +%s)
+            if [ -f "$RELEASE" ]; then
+              echo "Release file detected; shutting down workspace"; break
+            fi
+            if [ $((NOW - START)) -ge "$LIMIT" ]; then
+              echo "Deadline reached; shutting down workspace"; break
+            fi
+            sleep 15
+          done
+          # Graceful shutdown through the supervisor admin API.
+          curl -fsS -X POST "http://127.0.0.1:9100/shutdown" > /dev/null || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Best-effort cleanup; the VM is destroyed by GitHub after the job.
+          curl -fsS -X POST "http://127.0.0.1:9100/shutdown" > /dev/null || true
+          pkill -f "workspace-mcp" || true
+          pkill -f "cloudflared" || true
+          echo "workspace cleaned up; hosted VM will be decommissioned by GitHub"

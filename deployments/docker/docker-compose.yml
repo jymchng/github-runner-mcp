@@ -1,0 +1,29 @@
+version: "3.9"
+
+# Local multi-container deployment: workspace MCP server + cloudflared tunnel.
+# The tunnel container reads the local server over the compose network.
+# Start:  docker compose -f deployments/docker/docker-compose.yml up -d
+# Stop:   docker compose -f deployments/docker/docker-compose.yml down
+
+services:
+  workspace:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile
+    environment:
+      WSMCP_CONFIG: /data/config.json
+    volumes:
+      - workspace-config:/data
+    restart: unless-stopped
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --url http://workspace:8080 --no-autoupdate
+    depends_on:
+      - workspace
+    restart: unless-stopped
+    # The quick-tunnel URL appears in the container logs:
+    #   docker compose logs tunnel | grep trycloudflare
+
+volumes:
+  workspace-config:

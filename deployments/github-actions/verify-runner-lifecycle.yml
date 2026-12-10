@@ -1,0 +1,84 @@
+name: verify-runner-lifecycle
+
+# Experimental harness for the claims in docs/research.md section 2.
+#
+# Dispatch this workflow and read the log. Expected outcomes are annotated
+# inline; if a live run ever contradicts a documented claim, file an issue and
+# update research.md.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  lifecycle-probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Probe 1 - detached background process within the job
+        # EXPECTED: nohup/setsid processes RUN for the rest of the job (they
+        # are visible from later steps), but are killed during job cleanup
+        # (actions/runner #598, #26925). Nothing observable AFTER the job:
+        # the VM is destroyed (docs: fresh VM per job).
+        run: |
+          set -euo pipefail
+          setsid nohup sh -c 'while true; do date >> /tmp/detached.log; sleep 5; done' >/dev/null 2>&1 &
+          echo "detached pid: $!"
+          sleep 2
+          cat /tmp/detached.log || true
+
+      - name: Probe 2 - detached process visible from a later step
+        run: |
+          tail -3 /tmp/detached.log && echo "OK: detached process still running in later step"
+
+      - name: Probe 3 - IMDS + public egress address
+        # EXPECTED: hosted runners are Azure VMs; IMDS responds at
+        # 169.254.169.254 (Microsoft docs). Public IP is egress-only, not
+        # inbound-reachable.
+        run: |
+          set -euo pipefail
+          echo "public egress IPv4: $(curl -fsS https://api.ipify.org)"
+          curl -fsS -H Metadata:true --noproxy '*' \
+            "http://169.254.169.254/metadata/instance?api-version=2021-02-01" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin)["compute"]; print("IMDS ok:", d["azEnvironment"], d["location"])' \
+            || echo "IMDS unreachable (unexpected for hosted runners)"
+
+      - name: Probe 4 - signal delivery to step leader
+        # EXPECTED (workflow cancellation reference): the runner signals the
+        # step's ENTRY PROCESS with SIGINT, then SIGTERM (~7.5s), then kills.
+        # Children receive no signal directly (community discussion #26311).
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import signal, sys, time
+          def handler(signum, frame):
+              print(f"received signal {signal.Signals(signum).name}")
+              sys.exit(0)
+          for sig in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(sig, handler)
+          print("waiting for SIGINT/SIGTERM... (workflow cancellation will hit this step)")
+          while True:
+              time.sleep(1)
+          PY
+
+      - name: Probe 5 - process-tree cleanup behavior
+        # EXPECTED: leftover background processes spawned by earlier steps are
+        # killed by the runner's job cleanup before job end (verified by
+        # checking whether the detached loop is still alive here).
+        run: |
+          if pgrep -f 'detached.log' > /dev/null; then
+            echo "detached process still alive before job end (cleanup pending)"
+          else
+            echo "detached process already reaped"
+          fi
+
+  cancellation-semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Long-running step to be cancelled
+        # Cancel this workflow run from the UI while this step runs to observe
+        # SIGINT/SIGTERM delivery in the job log (Probe 4 runs in the other
+        # job; here we simply hold the job).
+        run: |
+          echo "Sleeping 8 minutes; cancel the workflow now to observe signals"
+          sleep 480

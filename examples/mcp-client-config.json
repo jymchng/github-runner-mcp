@@ -1,0 +1,27 @@
+# Example: connect an external MCP client to a running workspace.
+#
+# Replace <endpoint> with the mcp_endpoint from the workspace descriptor
+# (job summary, `workspace-mcp describe`, or admin /metadata), and <token>
+# with the bearer token from the runner-side config file.
+#
+# Generic MCP client configuration (Claude Code, inspector, etc.):
+{
+  "mcpServers": {
+    "workspace": {
+      "url": "https://<endpoint>/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+
+# curl sanity checks:
+#   curl -s https://<endpoint>/healthz          -> {"status":"ok",...}
+#   curl -i https://<endpoint>/mcp              -> 401 (auth enforced)
+#
+# Interactive exploration:
+#   npx @modelcontextprotocol/inspector
+#     transport: Streamable HTTP
+#     URL: https://<endpoint>/mcp
+#     header: Authorization: Bearer <token>
