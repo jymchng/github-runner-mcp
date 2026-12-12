@@ -75,10 +75,16 @@ check_comments() {
     echo "release-watch: gh not available; issue polling disabled" >&2
     return 1
   fi
-  local bodies
-  bodies=$("$GH" api --paginate \
+  local bodies errfile
+  errfile=$(mktemp)
+  if ! bodies=$("$GH" api --paginate \
       "repos/${REPO}/issues/${ISSUE}/comments?since=${SINCE}&per_page=100" \
-      --jq '.[].body' 2>/dev/null) || return 1
+      --jq '.[].body' 2>"$errfile"); then
+    echo "release-watch: gh api failed; issue polling disabled: $(head -3 "$errfile")" >&2
+    rm -f "$errfile"
+    return 1
+  fi
+  rm -f "$errfile"
 
   # Match a /release token that either stands alone or names this workspace.
   local line
@@ -103,6 +109,10 @@ evaluate() {
 if [ "$ONCE" -eq 1 ]; then
   if evaluate; then exit 0; fi
   exit 3
+fi
+
+if [ -z "$ISSUE" ] || [ -z "$REPO" ]; then
+  echo "release-watch: no issue configured; only the local marker can release this workspace"
 fi
 
 while true; do

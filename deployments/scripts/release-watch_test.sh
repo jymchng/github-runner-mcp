@@ -91,6 +91,20 @@ code=$("$SCRIPT" --since 1970-01-01T00:00:00Z --interval 1 --deadline-epoch $(( 
 expect 4 "$code" "polling mode honours deadline"
 grep -q "deadline reached" "$TMP/out" && ok "deadline reason reported" || nok "deadline reason reported"
 
+# 12. A failing gh (for example: no GH_TOKEN in CI) must say so on stderr,
+# not fail silently.
+cat > "$TMP/gh-fail" <<'STUB'
+#!/usr/bin/env bash
+echo "gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable." >&2
+exit 4
+STUB
+chmod +x "$TMP/gh-fail"
+GH_BIN="$TMP/gh-fail" "$SCRIPT" --since 1970-01-01T00:00:00Z --repo o/r --issue 5 --once \
+  > "$TMP/out" 2> "$TMP/err"
+code=$?
+expect 3 "$code" "gh failure keeps serving"
+grep -q "GH_TOKEN" "$TMP/err" && ok "gh failure is reported, not swallowed" || nok "gh failure is reported, not swallowed"
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

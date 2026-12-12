@@ -206,6 +206,9 @@ jobs:
         #   - max_minutes elapses, or the 360-minute job timeout hits.
         # The MCP server keeps serving throughout this step; it is stopped
         # afterwards via the supervisor admin API.
+        env:
+          # gh api must authenticate, or every poll silently fails.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           START=$(date +%s)
