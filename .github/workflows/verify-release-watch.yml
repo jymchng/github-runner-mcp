@@ -1,0 +1,80 @@
+name: verify-release-watch
+
+# Verifies that the keep-alive release signal works on a real runner,
+# in isolation from the tunnel. Dispatch it, then comment "/release" on the
+# issue named by release_issue. The job should end within one poll interval.
+#
+# This exists because the first live run of mode A revealed that gh had no
+# token in the pause step, so every poll failed silently.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_issue:
+        description: Issue number to poll for a /release comment
+        required: true
+      max_minutes:
+        description: Safety cap
+        required: false
+        default: "5"
+      expect_release:
+        description: >-
+          When true, wait for a /release comment; when false, prove that the
+          deadline path exits on its own
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  release-watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Confirm gh is authenticated
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${{ inputs.release_issue }}" \
+            --jq '.number' > /dev/null
+          echo "gh api works with the workflow token"
+
+      - name: Wait for release (or deadline)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          LIMIT=$(( ${{ inputs.max_minutes }} * 60 ))
+          SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "watching issue #${{ inputs.release_issue }} since $SINCE (cap: ${{ inputs.max_minutes }} min)"
+          echo "now comment /release on that issue"
+          set +e
+          ./deployments/scripts/release-watch.sh \
+            --since "$SINCE" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --issue "${{ inputs.release_issue }}" \
+            --workspace-id "verify-${GITHUB_RUN_ID}" \
+            --deadline-epoch "$(( START + LIMIT ))"
+          rc=$?
+          set -e
+          echo "release-watch exited $rc"
+          case "$rc" in
+            0) echo "observed a release request" ;;
+            4) echo "reached the deadline without a release request" ;;
+            *) echo "::error::unexpected exit $rc"; exit 1 ;;
+          esac
+          if [ "${{ inputs.expect_release }}" = "true" ] && [ "$rc" != "0" ]; then
+            echo "::error::expected a /release comment, saw none"
+            exit 1
+          fi
+          if [ "${{ inputs.expect_release }}" = "false" ] && [ "$rc" != "4" ]; then
+            echo "::error::expected the deadline path, saw release"
+            exit 1
+          fi
