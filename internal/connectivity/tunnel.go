@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -36,6 +37,10 @@ var trycloudflareURL = regexp.MustCompile(`https://(?:[a-z0-9]+-){2,}[a-z0-9]+\.
 
 // ngrokURL matches the public URL printed by ngrok.
 var ngrokURL = regexp.MustCompile(`https://(?:[a-z0-9]+-)*[a-z0-9]+\.ngrok(-free)?\.(app|dev|io)`)
+
+// anyTunnelHost matches the https host printed by a named cloudflared tunnel,
+// which can be on any proxied domain (not just trycloudflare.com).
+var anyTunnelHost = regexp.MustCompile(`https://[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::[0-9]+)?`)
 
 // Manager owns the tunnel process and the published endpoint.
 type Manager struct {
@@ -153,9 +158,18 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 	switch m.cfg.Tunnel {
 	case config.TunnelCloudflared:
 		args := []string{"tunnel", "--url", "http://" + m.cfg.ListenAddr, "--no-autoupdate"}
+		if m.cfg.TunnelToken != "" {
+			// Named tunnel: much more reliable than an unauthenticated quick
+			// tunnel, which Cloudflare rate-limits per egress IP (HTTP 429 on
+			// shared CI runners). The token carries the DNS route, so we read
+			// the hostname from the tunnel's own output.
+			args = append(args, "--token", m.cfg.TunnelToken)
+			urlRe = anyTunnelHost
+		} else {
+			urlRe = trycloudflareURL
+		}
 		args = append(args, m.cfg.TunnelExtra...)
 		cmd = exec.CommandContext(ctx, m.tunnelBin("cloudflared"), args...)
-		urlRe = trycloudflareURL
 	case config.TunnelNgrok:
 		args := []string{"http", m.cfg.ListenAddr}
 		if m.cfg.TunnelToken != "" {
@@ -196,6 +210,7 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 	m.mu.Unlock()
 
 	endpointCh := make(chan string, 1)
+	exitedCh := make(chan exitInfo, 1)
 	scan := func(r io.Reader) {
 		sc := bufio.NewScanner(r)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -214,11 +229,28 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 	go scan(stdout)
 	go scan(stderr)
 
+	// Detect early death (bad token, rate limit, missing binary at exec time):
+	// waiting the full timeout wastes minutes and hides the reason. Watch the
+	// process handle rather than calling Wait (Monitor owns Wait).
+	go func() {
+		state, err := cmd.Process.Wait()
+		exitedCh <- exitInfo{state: state, err: err}
+	}()
+
 	select {
 	case url := <-endpointCh:
 		m.setEndpoint(url)
 		m.setNote("tunnel running; endpoint published from " + string(m.cfg.Tunnel))
 		return nil
+	case info := <-exitedCh:
+		// Give the scanners a moment to drain the process's final output.
+		time.Sleep(100 * time.Millisecond)
+		detail := ""
+		if info.err != nil {
+			detail = ": " + info.err.Error()
+		}
+		return fmt.Errorf("%s tunnel exited before publishing a URL%s; last output:\n%s",
+			m.cfg.Tunnel, detail, tail.String())
 	case <-time.After(90 * time.Second):
 		_ = cmd.Process.Kill()
 		return fmt.Errorf("timed out waiting for %s tunnel URL; last output:\n%s",
@@ -227,6 +259,12 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 		_ = cmd.Process.Kill()
 		return ctx.Err()
 	}
+}
+
+// exitInfo reports how a tunnel process terminated.
+type exitInfo struct {
+	state *os.ProcessState
+	err   error
 }
 
 // tailRing keeps the last N lines of a process's output.

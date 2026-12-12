@@ -242,6 +242,29 @@ func TestEndpointShapeIsConsistent(t *testing.T) {
 	}
 }
 
+func TestStartFailsFastWhenTunnelExits(t *testing.T) {
+	// A tunnel that dies immediately (bad token, 429) must fail at once with
+	// its output, not after the 90s URL timeout.
+	dir := t.TempDir()
+	bin := fakeTunnel(t, dir, `echo "ERR quick tunnel provisioning failed with status 429" >&2; exit 1`)
+	m := NewManager(testConfig(t, bin))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := m.Start(ctx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected Start to fail")
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("Start took %s; should fail fast when the tunnel exits", elapsed)
+	}
+	if !strings.Contains(err.Error(), "429") {
+		t.Errorf("error omits tunnel output: %v", err)
+	}
+}
+
 func TestManagedBackends(t *testing.T) {
 	cases := map[config.TunnelBackend]bool{
 		config.TunnelCloudflared: true,

@@ -32,6 +32,14 @@ on:
           remote release; the job then runs to max_minutes)
         required: false
         default: ""
+      tunnel_token_secret:
+        description: >-
+          Name of a secret holding a cloudflared tunnel token, for a named
+          tunnel. Strongly recommended on hosted runners: unauthenticated
+          quick tunnels are rate-limited per egress IP and shared CI IPs
+          frequently get HTTP 429.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -95,6 +103,21 @@ jobs:
           EOF
           chmod 600 "$WS_ROOT/.workspace/config.json"
           echo "WSMCP_CONFIG=$WS_ROOT/.workspace/config.json" >> "$GITHUB_ENV"
+          # Optional named-tunnel token (masked by the runner; never logged).
+          # Skip the export when the secret is absent so the env var is simply
+          # unset rather than empty.
+          TUNNEL_TOKEN='${{ inputs.tunnel_token_secret != '' && secrets[inputs.tunnel_token_secret] || '' }}'
+          if [ -n "$TUNNEL_TOKEN" ]; then
+            {
+              echo "WSMCP_TUNNEL_TOKEN<<WSMCP_EOF"
+              echo "$TUNNEL_TOKEN"
+              echo "WSMCP_EOF"
+            } >> "$GITHUB_ENV"
+            echo "using a named cloudflared tunnel"
+          else
+            echo "no tunnel token: using an unauthenticated quick tunnel, which"
+            echo "Cloudflare rate-limits per egress IP (HTTP 429 is likely on shared runners)"
+          fi
 
       - name: Start supervisor (server + cloudflared tunnel)
         run: |
@@ -107,19 +130,27 @@ jobs:
           setsid nohup workspace-mcp supervisor > "$WS_ROOT/.workspace/supervisor.log" 2>&1 &
           # Ask the supervisor for READY and the published endpoint rather
           # than scraping the log: the admin API is the source of truth.
-          for _ in $(seq 1 60); do
+          # Wait for the admin API to come up first, otherwise every early
+          # poll looks like "state none" and the reason for failure is lost.
+          ready=0
+          for _ in $(seq 1 90); do
             STATE=$(curl -fsS "http://127.0.0.1:9100/state" 2>/dev/null \
               | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])' 2>/dev/null || true)
             if [ "$STATE" = "READY" ]; then
               echo "workspace READY"
+              ready=1
               break
             fi
             if [ "$STATE" = "FAILED" ]; then break; fi
             sleep 2
           done
-          if [ "${STATE:-}" != "READY" ]; then
+          if [ "$ready" != "1" ]; then
             echo "::error::workspace did not reach READY (last state: ${STATE:-none})"
             tail -50 "$WS_ROOT/.workspace/supervisor.log"
+            if grep -q "429\|Tunnelstore" "$WS_ROOT/.workspace/supervisor.log"; then
+              echo "::error::cloudflared quick tunnels are rate-limited per egress IP."
+              echo "::error::Retry, or create a named tunnel and set tunnel_token_secret."
+            fi
             exit 1
           fi
 

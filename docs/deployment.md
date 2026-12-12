@@ -61,6 +61,14 @@ What the workflow does, step by step:
    endpoint is fully usable.
 6. On release/timeout, the supervisor is shut down through the admin API.
 
+**Tunnel reliability:** Mode A defaults to a cloudflared *quick* tunnel
+(unauthenticated). Cloudflare rate-limits quick tunnels per egress IP, and
+GitHub-hosted runners share Azure egress pools, so `HTTP 429 Tunnelstore
+request failed` is common. If you need Mode A reliably, create a named
+Cloudflare tunnel, store its token as a repository secret, and pass the
+secret name as `tunnel_token_secret` when dispatching. The job prints a
+specific hint when it detects a 429.
+
 **Limitations (research.md section 2)**: the workspace dies with the job —
 workflow cancellation, the 6-hour job limit, or a runner failure all destroy
 it. Nothing can be detached to survive on GitHub-hosted runners. Do not use

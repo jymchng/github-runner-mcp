@@ -106,6 +106,7 @@ supervisor; expiry is evaluated against the descriptor's `expires_at`.
 | `401` from `/mcp` | missing/wrong bearer token | compare header against config token; check client header injection |
 | Endpoint unreachable from outside | tunnel down; URL rotated | `curl 127.0.0.1:9100/connectivity`; the supervisor detects the dead tunnel, restarts it, republishes the rotated endpoint and returns to READY automatically. Check `/connectivity` for the current URL; if restarts keep failing, inspect the tunnel backend |
 | cloudflared fails on hosted mode | egress blocked or binary missing | check step logs; ensure `cloudflared` installed (workflow does) |
+| `Tunnelstore request failed` / HTTP 429 | unauthenticated quick tunnels are rate-limited per egress IP; shared runner IPs hit the limit | use a named tunnel: set a `tunnel_token_secret` at dispatch. The supervisor now fails fast with the tunnel's own output instead of waiting 90 s |
 | `workspace_execute_command` returns exit 127 | program not on PATH of the child env | pass absolute path or install in bootstrap |
 | File tool error `path resolves outside the workspace root` | traversal/symlink escape (by design) | operate inside `workspace_root`; check for symlinks |
 | Server won't start: `auth token must not be empty` | config/env missing token | set `WSMCP_AUTH_TOKEN` or `WSMCP_AUTH_TOKEN_FILE` |
