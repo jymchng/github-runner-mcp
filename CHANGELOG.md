@@ -29,6 +29,34 @@ Keep a Changelog; versioning is SemVer.
 - Connectivity and supervisor tests covering tunnel start, death detection,
   restart, URL rotation and DEGRADED recovery.
 
+### Changed / added during live verification
+
+- Running the mode A workflow for real uncovered a chain of bugs the unit and
+  e2e tests could not see, because they build a Config in Go instead of
+  parsing the workflow's JSON. All are fixed and covered:
+  - `expires_after` etc. were bare `time.Duration`, so `"120m"` failed to
+    parse; a `config.Duration` type now accepts duration strings and legacy
+    integer nanoseconds.
+  - `auth_token` was tagged `json:"-"` and silently ignored; it is now read,
+    and `Config.MarshalJSON` redacts it and the tunnel token.
+  - The published endpoint was inconsistent (`none`/`direct`/`tailscale`
+    appended `/mcp`, cloudflared did not); all backends now publish a base
+    URL.
+  - The keep-alive job grepped the supervisor log for the URL, which was
+    never logged; it now polls the admin API and the supervisor logs the
+    endpoint.
+  - The keep-alive poll called `gh api` without `GH_TOKEN`, so every poll
+    failed silently; the step now sets it, and `release-watch.sh` reports gh
+    failures instead of swallowing them.
+  - Cloudflared quick tunnels are rate-limited per egress IP (HTTP 429 on
+    shared runner IPs); `--token` named-tunnel support added, with a
+    `tunnel_token_secret` input.
+  - Tunnel failures now fail fast with the tunnel's own output instead of
+    waiting the 90 s timeout, and an API host (`api.trycloudflare.com`) in an
+    error line is no longer mistaken for the tunnel URL.
+- `.github/workflows/verify-release-watch.yml` proves the release signal on a
+  real runner, independently of the tunnel.
+
 ## [0.1.0] - 2026-12-01
 
 Initial release.
