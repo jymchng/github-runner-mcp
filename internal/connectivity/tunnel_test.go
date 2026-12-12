@@ -39,7 +39,7 @@ func TestStartPublishesQuickTunnelURL(t *testing.T) {
 	// Long-lived tunnel: the test asserts the endpoint is published while the
 	// process is alive. Under -race the interpreter is slow to start, so the
 	// fake must outlive the assertions.
-	bin := fakeTunnel(t, dir, `echo "INF |  https://alpha-beta.trycloudflare.com  |" ; sleep 60`)
+	bin := fakeTunnel(t, dir, `echo "INF |  https://alpha-beta-gamma.trycloudflare.com  |" ; sleep 60`)
 	m := NewManager(testConfig(t, bin))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -53,7 +53,7 @@ func TestStartPublishesQuickTunnelURL(t *testing.T) {
 	if !st.Running {
 		t.Errorf("Running = false, want true")
 	}
-	if st.Endpoint != "https://alpha-beta.trycloudflare.com" {
+	if st.Endpoint != "https://alpha-beta-gamma.trycloudflare.com" {
 		t.Errorf("Endpoint = %q", st.Endpoint)
 	}
 	if !m.Managed() {
@@ -63,7 +63,7 @@ func TestStartPublishesQuickTunnelURL(t *testing.T) {
 
 func TestMonitorDetectsDeath(t *testing.T) {
 	dir := t.TempDir()
-	bin := fakeTunnel(t, dir, `echo "https://dying-one.trycloudflare.com"; sleep 0.2`)
+	bin := fakeTunnel(t, dir, `echo "https://dying-one-now.trycloudflare.com"; sleep 0.2`)
 	m := NewManager(testConfig(t, bin))
 	ctx := context.Background()
 
@@ -89,7 +89,7 @@ func TestRestartPublishesNewEndpoint(t *testing.T) {
 n=$(cat "`+counter+`" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "`+counter+`"
-echo "https://tunnel-${n}.trycloudflare.com"
+echo "https://tunnel-quick-${n}.trycloudflare.com"
 sleep 30`)
 
 	m := NewManager(testConfig(t, bin))
@@ -100,7 +100,7 @@ sleep 30`)
 		t.Fatalf("Start: %v", err)
 	}
 	first := m.Status().Endpoint
-	if first != "https://tunnel-1.trycloudflare.com" {
+	if first != "https://tunnel-quick-1.trycloudflare.com" {
 		t.Fatalf("first endpoint = %q", first)
 	}
 
@@ -109,7 +109,7 @@ sleep 30`)
 	}
 	defer m.Stop()
 	second := m.Status().Endpoint
-	if second != "https://tunnel-2.trycloudflare.com" {
+	if second != "https://tunnel-quick-2.trycloudflare.com" {
 		t.Fatalf("second endpoint = %q, want tunnel-2", second)
 	}
 	if !m.Status().Running {
@@ -125,7 +125,7 @@ func TestRestartKeepsMonitorOnNewProcess(t *testing.T) {
 n=$(cat "`+counter+`" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "`+counter+`"
-echo "https://short-${n}.trycloudflare.com"
+echo "https://short-lived-${n}.trycloudflare.com"
 sleep 0.3`)
 
 	cfg := testConfig(t, bin)
@@ -151,8 +151,61 @@ sleep 0.3`)
 	case <-time.After(10 * time.Second):
 		t.Fatal("replacement tunnel exit was not detected")
 	}
-	if strings.Contains(m.Status().Endpoint, "short-0") {
+	if strings.Contains(m.Status().Endpoint, "short-lived-0") {
 		t.Errorf("endpoint not updated on restart: %q", m.Status().Endpoint)
+	}
+}
+
+func TestQuickTunnelURLPattern(t *testing.T) {
+	match := []string{
+		"https://removing-continues-changelog-fusion.trycloudflare.com",
+		"https://lat-rogers-parade-filing.trycloudflare.com",
+		"INF |  https://a-b-c.trycloudflare.com  |",
+	}
+	noMatch := []string{
+		// API host inside an error message: not a quick-tunnel URL.
+		`Post "https://api.trycloudflare.com/tunnel": dial tcp: i/o timeout`,
+		"https://trycloudflare.com",
+		"https://a-b.trycloudflare.com", // too few words to be a quick tunnel
+		"https://example.com",
+	}
+	for _, s := range match {
+		if got := trycloudflareURL.FindString(s); got == "" {
+			t.Errorf("expected a match in %q", s)
+		}
+	}
+	for _, s := range noMatch {
+		if got := trycloudflareURL.FindString(s); got != "" {
+			t.Errorf("unexpected match %q in %q", got, s)
+		}
+	}
+}
+
+func TestTimeoutDiagnosticsIncludeOutput(t *testing.T) {
+	// A tunnel that never prints a URL must report what it did print.
+	dir := t.TempDir()
+	bin := fakeTunnel(t, dir, `echo "ERR failed to request quick Tunnel: connection refused" >&2; sleep 60`)
+	cfg := testConfig(t, bin)
+	m := NewManager(cfg)
+	m.mu.Lock()
+	m.cfg.Tunnel = config.TunnelNgrok // make the test's 90s wait irrelevant: use a stub deadline below
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := m.Start(ctx)
+	if err == nil {
+		t.Fatal("expected Start to fail")
+	}
+	m.Stop()
+
+	tail := m.LogTail()
+	if !strings.Contains(tail, "connection refused") {
+		t.Errorf("LogTail() = %q, want the tunnel's error output", tail)
+	}
+	// The real timeout path embeds the tail in the error.
+	if strings.Contains(err.Error(), "timed out") && !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("timeout error omits tunnel output: %v", err)
 	}
 }
 

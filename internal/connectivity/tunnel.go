@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -28,9 +29,13 @@ type Status struct {
 }
 
 // trycloudflareURL matches the quick-tunnel URL printed by cloudflared.
-var trycloudflareURL = regexp.MustCompile(`https://[-a-zA-Z0-9]+\.trycloudflare\.com`)
+// Quick-tunnel hostnames always carry at least three dash-separated words
+// (e.g. "lat-rogers-parade-filing"), which excludes API endpoints like
+// "api.trycloudflare.com" that appear inside error messages.
+var trycloudflareURL = regexp.MustCompile(`https://(?:[a-z0-9]+-){2,}[a-z0-9]+\.trycloudflare\.com`)
 
-var ngrokURL = regexp.MustCompile(`https://[-a-zA-Z0-9]+\.ngrok(-free)?\.(app|dev|io)`)
+// ngrokURL matches the public URL printed by ngrok.
+var ngrokURL = regexp.MustCompile(`https://(?:[a-z0-9]+-)*[a-z0-9]+\.ngrok(-free)?\.(app|dev|io)`)
 
 // Manager owns the tunnel process and the published endpoint.
 type Manager struct {
@@ -45,6 +50,7 @@ type Manager struct {
 	note       string
 	addresses  networking.AddressGroups
 	imds       *networking.IMDSInfo
+	logTail    *tailRing
 	watch      func() // invoked when the watched tunnel process exits
 }
 
@@ -181,22 +187,22 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 	m.cmd = cmd
 	m.mu.Unlock()
 
+	// Keep the tail of the tunnel's output so a failure explains itself. The
+	// scanner loops already read every line; they feed this ring buffer (and
+	// look for the URL on the way through).
+	tail := newTailRing(40)
+	m.mu.Lock()
+	m.logTail = tail
+	m.mu.Unlock()
+
 	endpointCh := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(stdout)
+	scan := func(r io.Reader) {
+		sc := bufio.NewScanner(r)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
-			if u := urlRe.FindString(sc.Text()); u != "" {
-				endpointCh <- u
-				return
-			}
-		}
-	}()
-	go func() {
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			if u := urlRe.FindString(sc.Text()); u != "" {
+			line := sc.Text()
+			tail.add(line)
+			if u := urlRe.FindString(line); u != "" {
 				select {
 				case endpointCh <- u:
 				default:
@@ -204,7 +210,9 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 				return
 			}
 		}
-	}()
+	}
+	go scan(stdout)
+	go scan(stderr)
 
 	select {
 	case url := <-endpointCh:
@@ -213,11 +221,50 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 		return nil
 	case <-time.After(90 * time.Second):
 		_ = cmd.Process.Kill()
-		return fmt.Errorf("timed out waiting for %s tunnel URL", m.cfg.Tunnel)
+		return fmt.Errorf("timed out waiting for %s tunnel URL; last output:\n%s",
+			m.cfg.Tunnel, tail.String())
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
 		return ctx.Err()
 	}
+}
+
+// tailRing keeps the last N lines of a process's output.
+type tailRing struct {
+	mu    sync.Mutex
+	lines []string
+	max   int
+}
+
+func newTailRing(max int) *tailRing { return &tailRing{max: max} }
+
+func (t *tailRing) add(line string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lines = append(t.lines, line)
+	if len(t.lines) > t.max {
+		t.lines = t.lines[len(t.lines)-t.max:]
+	}
+}
+
+func (t *tailRing) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.lines) == 0 {
+		return "(no output)"
+	}
+	return strings.Join(t.lines, "\n")
+}
+
+// LogTail returns the last lines of tunnel output, for diagnostics.
+func (m *Manager) LogTail() string {
+	m.mu.Lock()
+	t := m.logTail
+	m.mu.Unlock()
+	if t == nil {
+		return ""
+	}
+	return t.String()
 }
 
 // runTailscale brings up tailscale and reports the tailnet endpoint.

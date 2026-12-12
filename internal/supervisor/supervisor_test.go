@@ -78,7 +78,7 @@ func TestTunnelRestartRecoversDegraded(t *testing.T) {
 n=$(cat %q 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > %q
-echo "https://attempt-${n}.trycloudflare.com"
+echo "https://attempt-number-${n}.trycloudflare.com"
 sleep 0.4
 `, counter, counter)
 	if err := os.WriteFile(tunnel, []byte(script), 0o755); err != nil {
@@ -122,7 +122,7 @@ sleep 0.4
 	if !strings.HasSuffix(desc.MCPEndpoint, ".trycloudflare.com") {
 		t.Errorf("endpoint not republished after restart: %q", desc.MCPEndpoint)
 	}
-	if strings.HasSuffix(desc.MCPEndpoint, "attempt-1.trycloudflare.com") {
+	if strings.HasSuffix(desc.MCPEndpoint, "attempt-number-1.trycloudflare.com") {
 		t.Errorf("endpoint never rotated past the first tunnel: %q", desc.MCPEndpoint)
 	}
 	// The live manager endpoint and the persisted descriptor agree.
