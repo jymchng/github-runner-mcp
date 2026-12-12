@@ -40,7 +40,7 @@ jobs:
       WS_ROOT: ${{ inputs.workspace_root }}
     steps:
       - name: Checkout project sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build workspace-mcp
         run: |
