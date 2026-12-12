@@ -209,6 +209,39 @@ func TestTimeoutDiagnosticsIncludeOutput(t *testing.T) {
 	}
 }
 
+func TestEndpointShapeIsConsistent(t *testing.T) {
+	// Every backend must publish a base URL without "/mcp"; clients append the
+	// MCP path. cloudflared used to be the only backend following this rule.
+	dir := t.TempDir()
+
+	// TunnelNone: local endpoint.
+	cfg := testConfig(t, fakeTunnel(t, dir, `sleep 60`))
+	cfg.Tunnel = config.TunnelNone
+	m := NewManager(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("none: %v", err)
+	}
+	if got := m.Endpoint(); strings.HasSuffix(got, "/mcp") {
+		t.Errorf("none endpoint = %q, want a base URL without /mcp", got)
+	}
+	if got := m.Endpoint(); !strings.HasSuffix(got, cfg.ListenAddr) {
+		t.Errorf("none endpoint = %q, want it to end with the listen addr", got)
+	}
+
+	// Direct: base URL too.
+	cfg2 := testConfig(t, fakeTunnel(t, dir, `sleep 60`))
+	cfg2.Tunnel = config.TunnelDirect
+	m2 := NewManager(cfg2)
+	if err := m2.Start(ctx); err != nil {
+		t.Skipf("direct backend unavailable in this environment: %v", err)
+	}
+	if got := m2.Endpoint(); strings.HasSuffix(got, "/mcp") {
+		t.Errorf("direct endpoint = %q, want a base URL without /mcp", got)
+	}
+}
+
 func TestManagedBackends(t *testing.T) {
 	cases := map[config.TunnelBackend]bool{
 		config.TunnelCloudflared: true,

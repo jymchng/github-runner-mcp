@@ -81,7 +81,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	switch m.cfg.Tunnel {
 	case config.TunnelNone:
 		m.setNote("tunnel disabled; endpoint only reachable on the runner itself")
-		m.setEndpoint(fmt.Sprintf("http://%s/mcp", m.cfg.ListenAddr))
+		m.setEndpoint(fmt.Sprintf("http://%s", m.cfg.ListenAddr))
 		return nil
 	case config.TunnelDirect:
 		m.mu.Lock()
@@ -97,7 +97,7 @@ func (m *Manager) Start(ctx context.Context) error {
 			return fmt.Errorf("direct backend: no usable IP address found")
 		}
 		m.setNote("direct binding; TLS must be terminated by an operator proxy")
-		m.setEndpoint(fmt.Sprintf("http://%s:%d/mcp", ip, m.cfg.PublicPort))
+		m.setEndpoint(fmt.Sprintf("http://%s:%d", ip, m.cfg.PublicPort))
 		return nil
 	case config.TunnelCloudflared, config.TunnelNgrok:
 		return m.runCommandTunnel(ctx)
@@ -284,7 +284,7 @@ func (m *Manager) runTailscale(ctx context.Context) error {
 		return fmt.Errorf("tailscale reported no IPv4 address")
 	}
 	m.setNote("tailscale; endpoint reachable only inside the tailnet")
-	m.setEndpoint(fmt.Sprintf("http://%s:%d/mcp", ip, m.cfg.PublicPort))
+	m.setEndpoint(fmt.Sprintf("http://%s:%d", ip, m.cfg.PublicPort))
 	return nil
 }
 
@@ -383,6 +383,9 @@ func (m *Manager) Endpoint() string {
 	return m.endpoint
 }
 
+// setEndpoint publishes the externally reachable base URL, without a trailing
+// "/mcp": every backend reports the same shape, and clients append the MCP
+// path themselves (see docs/operations.md).
 func (m *Manager) setEndpoint(u string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

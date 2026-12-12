@@ -105,16 +105,23 @@ jobs:
           # The supervisor owns the server child and the tunnel. It runs as a
           # background process OF THIS JOB; it dies with the job (documented).
           setsid nohup workspace-mcp supervisor > "$WS_ROOT/.workspace/supervisor.log" 2>&1 &
-          # Wait for the tunnel endpoint to be published.
+          # Ask the supervisor for READY and the published endpoint rather
+          # than scraping the log: the admin API is the source of truth.
           for _ in $(seq 1 60); do
-            if grep -q trycloudflare.com "$WS_ROOT/.workspace/supervisor.log" 2>/dev/null; then
+            STATE=$(curl -fsS "http://127.0.0.1:9100/state" 2>/dev/null \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])' 2>/dev/null || true)
+            if [ "$STATE" = "READY" ]; then
+              echo "workspace READY"
               break
             fi
+            if [ "$STATE" = "FAILED" ]; then break; fi
             sleep 2
           done
-          grep -E "trycloudflare.com" "$WS_ROOT/.workspace/supervisor.log" || {
-            echo "tunnel failed to start"; tail -50 "$WS_ROOT/.workspace/supervisor.log"; exit 1;
-          }
+          if [ "${STATE:-}" != "READY" ]; then
+            echo "::error::workspace did not reach READY (last state: ${STATE:-none})"
+            tail -50 "$WS_ROOT/.workspace/supervisor.log"
+            exit 1
+          fi
 
       - name: Health check
         run: |
@@ -130,22 +137,23 @@ jobs:
       - name: Publish workspace descriptor (endpoint + IPs, no secrets)
         run: |
           set -euo pipefail
+          ENDPOINT=$(curl -fsS "http://127.0.0.1:9100/metadata" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("mcp_endpoint",""))')
           DESCRIPTOR=$(workspace-mcp describe)
-          ENDPOINT=$(echo "$DESCRIPTOR" | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | head -1 || true)
           PRIVATE_IP=$(hostname -I | awk '{print $1}')
           PUBLIC_IP=$(curl -fsS https://api.ipify.org || echo unknown)
           {
             echo "## Workspace ready"
             echo ""
             echo "- Workspace ID: \`ws-hosted-${GITHUB_RUN_ID}\`"
-            echo "- MCP endpoint: ${ENDPOINT}/mcp"
+            echo "- MCP endpoint: ${ENDPOINT}"
             echo "- Runner private IP: ${PRIVATE_IP} (NOT inbound-reachable)"
             echo "- Runner public egress IP: ${PUBLIC_IP} (NOT inbound-reachable)"
             echo "- Runner type: github-hosted (ephemeral, <= 6 h)"
             echo ""
             echo "### Connect an MCP client"
             echo '```json'
-            echo "{\"mcpServers\":{\"workspace\":{\"url\":\"${ENDPOINT}/mcp\",\"headers\":{\"Authorization\":\"Bearer <token>\"}}}}"
+            echo "{\"mcpServers\":{\"workspace\":{\"url\":\"${ENDPOINT}\",\"headers\":{\"Authorization\":\"Bearer <token>\"}}}}"
             echo '```'
             echo ""
             echo "The bearer token is in \`${WS_ROOT}/.workspace/config.json\` on the runner"

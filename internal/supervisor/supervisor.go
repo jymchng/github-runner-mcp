@@ -165,6 +165,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	s.descriptor.MCPEndpoint = status.Endpoint
 	s.mu.Unlock()
 	_ = s.persist()
+	s.log.Info("workspace endpoint published",
+		"tunnel", string(s.cfg.Tunnel),
+		"endpoint", status.Endpoint,
+	)
 
 	// 2) Start the MCP server child. READY is only published once the child
 	// actually answers its health endpoint, so a published endpoint is
