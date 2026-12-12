@@ -58,7 +58,7 @@ func New(cfg config.Config, log *slog.Logger) (*Server, error) {
 	audit := security.NewAudit(log)
 	fsSvc := filesystem.New(guard, cfg.MaxFileSize)
 	procReg := process.NewRegistry(cfg.MaxProcesses, cfg.MaxOutputSize)
-	termSvc := terminal.New(guard, procReg, cfg.DefaultTimeout, cfg.MaxTimeout, cfg.MaxOutputSize)
+	termSvc := terminal.New(guard, procReg, cfg.DefaultTimeout.Duration(), cfg.MaxTimeout.Duration(), cfg.MaxOutputSize)
 	gitSvc := git.New(termSvc, guard)
 
 	store, err := workspace.NewStore(cfg.StateDir)
@@ -98,7 +98,7 @@ func (s *Server) LastActivityUnix() int64 { return s.lastActivity.Load() }
 func (s *Server) handler() http.Handler {
 	opts := &mcp.StreamableHTTPOptions{
 		Logger:         s.log,
-		SessionTimeout: s.cfg.SessionTimeout,
+		SessionTimeout: s.cfg.SessionTimeout.Duration(),
 	}
 	streamable := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return s.mcp

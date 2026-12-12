@@ -93,8 +93,8 @@ sleep 0.4
 	cfg.AdminAddr = freeAddr(t)
 	cfg.Tunnel = config.TunnelCloudflared
 	cfg.TunnelCommand = tunnel
-	cfg.HealthInterval = 200 * time.Millisecond
-	cfg.ExpiresAfter = time.Hour
+	cfg.HealthInterval = config.Duration(200 * time.Millisecond)
+	cfg.ExpiresAfter = config.Duration(time.Hour)
 
 	store, err := workspace.NewStore(state)
 	if err != nil {
@@ -161,8 +161,8 @@ func TestHealthyChildIsNeverRestarted(t *testing.T) {
 	cfg.ListenAddr = freeAddr(t)
 	cfg.AdminAddr = freeAddr(t)
 	cfg.Tunnel = config.TunnelNone // nothing to watch; isolate child health
-	cfg.HealthInterval = 100 * time.Millisecond
-	cfg.ExpiresAfter = time.Hour
+	cfg.HealthInterval = config.Duration(100 * time.Millisecond)
+	cfg.ExpiresAfter = config.Duration(time.Hour)
 
 	store, err := workspace.NewStore(state)
 	if err != nil {

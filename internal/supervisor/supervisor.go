@@ -128,7 +128,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			OS:           "",
 			Arch:         "",
 			CreatedAt:    now,
-			ExpiresAt:    now.Add(s.cfg.ExpiresAfter),
+			ExpiresAt:    now.Add(s.cfg.ExpiresAfter.Duration()),
 			State:        workspace.StateProvisioning,
 			AuthHint:     "bearer token (see workspace config; never logged)",
 			Tunnel:       string(s.cfg.Tunnel),
@@ -294,11 +294,11 @@ func (s *Supervisor) stopChild(grace time.Duration) {
 // monitorLoops runs health, expiration, inactivity, and tunnel checks until a
 // stop is requested.
 func (s *Supervisor) monitorLoops(ctx context.Context, tunnelManaged bool) error {
-	health := time.NewTicker(s.cfg.HealthInterval)
+	health := time.NewTicker(s.cfg.HealthInterval.Duration())
 	defer health.Stop()
 	policy := time.NewTicker(15 * time.Second)
 	defer policy.Stop()
-	tunnel := time.NewTicker(s.cfg.HealthInterval)
+	tunnel := time.NewTicker(s.cfg.HealthInterval.Duration())
 	defer tunnel.Stop()
 
 	for {
@@ -367,7 +367,7 @@ func (s *Supervisor) watchTunnel(ctx context.Context, managed bool) {
 		// Back off so a persistently failing backend (bad binary, no network)
 		// is retried once per HealthInterval instead of spinning.
 		s.mu.Lock()
-		s.tunnelBackoffUntil = time.Now().Add(s.cfg.HealthInterval)
+		s.tunnelBackoffUntil = time.Now().Add(s.cfg.HealthInterval.Duration())
 		s.mu.Unlock()
 		return
 	}
@@ -457,7 +457,7 @@ func (s *Supervisor) enforcePolicies() {
 	}
 	if s.cfg.InactivityTTL > 0 {
 		last := s.lastActivity.Load()
-		if last > 0 && now.Sub(time.Unix(last, 0)) > s.cfg.InactivityTTL {
+		if last > 0 && now.Sub(time.Unix(last, 0)) > s.cfg.InactivityTTL.Duration() {
 			s.log.Info("workspace inactive beyond TTL; shutting down")
 			s.forceState(workspace.StateExpired)
 			s.requestShutdown()

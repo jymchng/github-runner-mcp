@@ -65,7 +65,7 @@ func e2eConfig(t *testing.T) (config.Config, int) {
 	cfg.ListenAddr = fmt.Sprintf("127.0.0.1:%d", port)
 	cfg.AdminAddr = fmt.Sprintf("127.0.0.1:%d", port+1)
 	cfg.Tunnel = config.TunnelNone
-	cfg.ExpiresAfter = time.Hour
+	cfg.ExpiresAfter = config.Duration(time.Hour)
 	return cfg, port
 }
 

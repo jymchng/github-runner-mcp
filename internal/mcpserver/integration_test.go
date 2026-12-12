@@ -27,7 +27,7 @@ func testConfig(t *testing.T) config.Config {
 	cfg.StateDir = t.TempDir()
 	cfg.AuthToken = strings.Repeat("t", 32)
 	cfg.Tunnel = config.TunnelNone
-	cfg.ExpiresAfter = time.Hour
+	cfg.ExpiresAfter = config.Duration(time.Hour)
 	return cfg
 }
 

@@ -41,6 +41,51 @@ const (
 	RunnerUnknown         RunnerType = "unknown"
 )
 
+// Duration is a time.Duration that marshals to and from a human-readable
+// string ("120m", "24h", "500ms"). Bare numbers are read as nanoseconds, which
+// is what time.Duration encodes, so configs written before this type existed
+// still load.
+type Duration time.Duration
+
+// Duration returns the underlying time.Duration.
+func (d Duration) Duration() time.Duration { return time.Duration(d) }
+
+// UnmarshalJSON accepts `"120m"` (string) or `7200000000000` (nanoseconds).
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	data := strings.TrimSpace(string(b))
+	if data == "" || data == "null" {
+		*d = 0
+		return nil
+	}
+	if data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*d = 0
+			return nil
+		}
+		v, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		*d = Duration(v)
+		return nil
+	}
+	var ns int64
+	if err := json.Unmarshal(b, &ns); err != nil {
+		return fmt.Errorf("invalid duration %s: want a string like \"30m\" or integer nanoseconds", data)
+	}
+	*d = Duration(ns)
+	return nil
+}
+
+// MarshalJSON writes the duration as a string.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
 // Config is the complete runtime configuration.
 type Config struct {
 	// Workspace identity
@@ -51,25 +96,28 @@ type Config struct {
 	RunnerType    RunnerType `json:"runner_type"`
 
 	// HTTP server
-	ListenAddr     string        `json:"listen_addr"`
-	AdminAddr      string        `json:"admin_addr"`
-	AuthToken      string        `json:"-"` // never serialized
-	SessionTimeout time.Duration `json:"session_timeout"`
-	RequestTimeout time.Duration `json:"request_timeout"`
+	ListenAddr string `json:"listen_addr"`
+	AdminAddr  string `json:"admin_addr"`
+	// AuthToken is read from the config file (the workflows put it there) but
+	// never serialized: MarshalJSON redacts it, and the type's own MarshalJSON
+	// is never used for the whole struct.
+	AuthToken      string   `json:"auth_token"`
+	SessionTimeout Duration `json:"session_timeout"`
+	RequestTimeout Duration `json:"request_timeout"`
 
 	// Filesystem security
 	MaxFileSize   int64 `json:"max_file_size"`
 	MaxOutputSize int64 `json:"max_output_size"`
 
 	// Terminal
-	DefaultTimeout time.Duration `json:"default_timeout"`
-	MaxTimeout     time.Duration `json:"max_timeout"`
-	MaxProcesses   int           `json:"max_processes"`
+	DefaultTimeout Duration `json:"default_timeout"`
+	MaxTimeout     Duration `json:"max_timeout"`
+	MaxProcesses   int      `json:"max_processes"`
 
 	// Lifecycle policies
-	ExpiresAfter  time.Duration `json:"expires_after"`
-	InactivityTTL time.Duration `json:"inactivity_timeout"`
-	DestroyOnStop bool          `json:"destroy_on_stop"`
+	ExpiresAfter  Duration `json:"expires_after"`
+	InactivityTTL Duration `json:"inactivity_timeout"`
+	DestroyOnStop bool     `json:"destroy_on_stop"`
 
 	// Connectivity
 	Tunnel      TunnelBackend `json:"tunnel"`
@@ -83,9 +131,9 @@ type Config struct {
 	TunnelCommand string `json:"tunnel_command,omitempty"`
 
 	// Supervision
-	RestartBackoff    time.Duration `json:"restart_backoff"`
-	RestartMaxBackoff time.Duration `json:"restart_max_backoff"`
-	HealthInterval    time.Duration `json:"health_interval"`
+	RestartBackoff    Duration `json:"restart_backoff"`
+	RestartMaxBackoff Duration `json:"restart_max_backoff"`
+	HealthInterval    Duration `json:"health_interval"`
 
 	// Logging
 	LogFile  string `json:"log_file"`
@@ -102,20 +150,20 @@ func Defaults() Config {
 		RunnerType:        RunnerUnknown,
 		ListenAddr:        "127.0.0.1:8080",
 		AdminAddr:         "127.0.0.1:9100",
-		SessionTimeout:    2 * time.Hour,
-		RequestTimeout:    120 * time.Second,
+		SessionTimeout:    Duration(2 * time.Hour),
+		RequestTimeout:    Duration(120 * time.Second),
 		MaxFileSize:       10 << 20, // 10 MiB
 		MaxOutputSize:     1 << 20,  // 1 MiB per stream
-		DefaultTimeout:    60 * time.Second,
-		MaxTimeout:        30 * time.Minute,
+		DefaultTimeout:    Duration(60 * time.Second),
+		MaxTimeout:        Duration(30 * time.Minute),
 		MaxProcesses:      32,
-		ExpiresAfter:      6 * time.Hour,
-		InactivityTTL:     0, // disabled by default
+		ExpiresAfter:      Duration(6 * time.Hour),
+		InactivityTTL:     Duration(0), // disabled by default
 		Tunnel:            TunnelCloudflared,
 		PublicPort:        8080,
-		RestartBackoff:    2 * time.Second,
-		RestartMaxBackoff: 1 * time.Minute,
-		HealthInterval:    10 * time.Second,
+		RestartBackoff:    Duration(2 * time.Second),
+		RestartMaxBackoff: Duration(1 * time.Minute),
+		HealthInterval:    Duration(10 * time.Second),
 		LogLevel:          "info",
 	}
 }
@@ -152,11 +200,11 @@ func (c Config) Validate() error {
 	// Timers must be positive: a zero or negative ticker panics in the
 	// supervisor's monitor loop.
 	for name, d := range map[string]time.Duration{
-		"health_interval":     c.HealthInterval,
-		"restart_backoff":     c.RestartBackoff,
-		"restart_max_backoff": c.RestartMaxBackoff,
-		"session_timeout":     c.SessionTimeout,
-		"request_timeout":     c.RequestTimeout,
+		"health_interval":     time.Duration(c.HealthInterval),
+		"restart_backoff":     time.Duration(c.RestartBackoff),
+		"restart_max_backoff": time.Duration(c.RestartMaxBackoff),
+		"session_timeout":     time.Duration(c.SessionTimeout),
+		"request_timeout":     time.Duration(c.RequestTimeout),
 	} {
 		if d <= 0 {
 			return fmt.Errorf("config: %s must be positive", name)
@@ -179,7 +227,6 @@ func Load(path string) (Config, error) {
 			return cfg, fmt.Errorf("config: parse %s: %w", path, err)
 		}
 	}
-
 	applyEnv(&cfg)
 
 	// Token can come from a dedicated file to keep it out of argv/env dumps.
@@ -195,6 +242,16 @@ func Load(path string) (Config, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// MarshalJSON serializes the config with the auth token redacted, so logging
+// or dumping a Config can never leak the bearer token.
+func (c Config) MarshalJSON() ([]byte, error) {
+	type alias Config // avoids recursion into MarshalJSON
+	out := alias(c)
+	out.AuthToken = ""
+	out.TunnelToken = ""
+	return json.Marshal(out)
 }
 
 // applyEnv overlays WSMCP_* environment variables on the config.
@@ -245,32 +302,32 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("WSMCP_DEFAULT_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
-			cfg.DefaultTimeout = d
+			cfg.DefaultTimeout = Duration(d)
 		}
 	}
 	if v := os.Getenv("WSMCP_EXPIRES_AFTER"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
-			cfg.ExpiresAfter = d
+			cfg.ExpiresAfter = Duration(d)
 		}
 	}
 	if v := os.Getenv("WSMCP_INACTIVITY_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
-			cfg.InactivityTTL = d
+			cfg.InactivityTTL = Duration(d)
 		}
 	}
 	if v := os.Getenv("WSMCP_HEALTH_INTERVAL"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			cfg.HealthInterval = d
+			cfg.HealthInterval = Duration(d)
 		}
 	}
 	if v := os.Getenv("WSMCP_RESTART_BACKOFF"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
-			cfg.RestartBackoff = d
+			cfg.RestartBackoff = Duration(d)
 		}
 	}
 	if v := os.Getenv("WSMCP_SESSION_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
-			cfg.SessionTimeout = d
+			cfg.SessionTimeout = Duration(d)
 		}
 	}
 	if v := os.Getenv("WSMCP_MAX_OUTPUT_SIZE"); v != "" {
