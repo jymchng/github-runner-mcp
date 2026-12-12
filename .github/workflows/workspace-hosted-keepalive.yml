@@ -26,6 +26,16 @@ on:
         description: Optional git repository to clone into the workspace
         required: false
         default: ""
+      release_issue:
+        description: >-
+          Issue number polled for a /release comment (leave empty to disable
+          remote release; the job then runs to max_minutes)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: read
 
 concurrency:
   group: workspace-hosted-${{ github.run_id }}
@@ -96,7 +106,7 @@ jobs:
           # background process OF THIS JOB; it dies with the job (documented).
           setsid nohup workspace-mcp supervisor > "$WS_ROOT/.workspace/supervisor.log" 2>&1 &
           # Wait for the tunnel endpoint to be published.
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if grep -q trycloudflare.com "$WS_ROOT/.workspace/supervisor.log" 2>/dev/null; then
               break
             fi
@@ -109,7 +119,7 @@ jobs:
       - name: Health check
         run: |
           set -euo pipefail
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -fsS "http://127.0.0.1:8080/healthz" > /dev/null; then
               echo "server healthy"; exit 0
             fi
@@ -140,6 +150,9 @@ jobs:
             echo ""
             echo "The bearer token is in \`${WS_ROOT}/.workspace/config.json\` on the runner"
             echo "(read it via the release step below or SSH). It is never printed to logs."
+            echo ""
+            echo "To end the session early, comment \`/release\` on issue"
+            echo "#${{ inputs.release_issue }} (or \`/release ws-hosted-${GITHUB_RUN_ID}\`)."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$DESCRIPTOR" > descriptor.json
           # Also visible in the log for tooling:
@@ -147,24 +160,37 @@ jobs:
 
       - name: Pause while serving (keep-alive with release signal)
         # Pattern researched from mxschmitt/action-tmate: block the job while
-        # serving; release when the marker file appears on the control branch
-        # or the deadline hits. The MCP server keeps serving during this step.
+        # serving. The workspace is released when:
+        #   - an operator touches $WS_ROOT/.release-requested on the runner, or
+        #   - someone comments "/release" (optionally "/release <workspace-id>")
+        #     on release_issue, or
+        #   - max_minutes elapses, or the 360-minute job timeout hits.
+        # The MCP server keeps serving throughout this step; it is stopped
+        # afterwards via the supervisor admin API.
         run: |
           set -euo pipefail
           START=$(date +%s)
           LIMIT=$(( ${{ inputs.max_minutes }} * 60 ))
-          RELEASE="$WS_ROOT/.release-requested"
-          echo "Workspace serving; polling for release every 15s (cap: ${{ inputs.max_minutes }} min)"
-          while true; do
-            NOW=$(date +%s)
-            if [ -f "$RELEASE" ]; then
-              echo "Release file detected; shutting down workspace"; break
-            fi
-            if [ $((NOW - START)) -ge "$LIMIT" ]; then
-              echo "Deadline reached; shutting down workspace"; break
-            fi
-            sleep 15
-          done
+          SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "Workspace serving on $(hostname); release by commenting"
+          echo "'/release' on issue #${{ inputs.release_issue }} (or /release ws-hosted-${GITHUB_RUN_ID})"
+          echo "cap: ${{ inputs.max_minutes }} min"
+          set +e
+          ./deployments/scripts/release-watch.sh \
+            --since "$SINCE" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --issue "${{ inputs.release_issue }}" \
+            --workspace-id "ws-hosted-${GITHUB_RUN_ID}" \
+            --marker "$WS_ROOT/.release-requested" \
+            --deadline-epoch "$(( START + LIMIT ))"
+          rc=$?
+          set -e
+          case "$rc" in
+            0) echo "release requested; shutting the workspace down" ;;
+            4) echo "keep-alive deadline reached; shutting the workspace down" ;;
+            2) echo "release-watch misconfigured; falling back to the deadline" ;;
+            *) echo "release-watch unexpected exit $rc; shutting down" ;;
+          esac
           # Graceful shutdown through the supervisor admin API.
           curl -fsS -X POST "http://127.0.0.1:9100/shutdown" > /dev/null || true
 

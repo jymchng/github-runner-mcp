@@ -19,7 +19,7 @@ filesystem containment.
 | Git tools | `internal/git` |
 | IP discovery + tunnel connectivity (cloudflared default) | `internal/networking`, `internal/connectivity` |
 | Lifecycle state machine + descriptor store | `internal/workspace` |
-| GitHub Actions workflows (3 modes + verification harness) | `deployments/github-actions/` |
+| GitHub Actions workflows (3 modes + verification harness) | `.github/workflows/` |
 | Standalone bootstrap script | `deployments/scripts/bootstrap.sh` |
 | Docker deployment | `deployments/docker/` |
 | Research and architecture documents | `docs/research.md`, `docs/architecture.md` |
@@ -51,6 +51,8 @@ export WSMCP_TUNNEL=none
 - **Self-hosted persistent / ephemeral:** dispatch the matching workflow or
   run `deployments/scripts/bootstrap.sh` directly on a VM. The supervisor
   owns the workspace independently of the workflow.
+- Release a keep-alive session early by commenting `/release` on the issue
+  named by the `release_issue` input (`deployments/scripts/release-watch.sh`).
 
 Details: `docs/deployment.md`. Connecting an agent: `docs/operations.md`.
 

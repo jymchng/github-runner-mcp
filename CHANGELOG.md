@@ -3,6 +3,32 @@
 All notable changes to this project are documented here. The format follows
 Keep a Changelog; versioning is SemVer.
 
+## [Unreleased]
+
+### Fixed
+
+- Deployment workflows moved from `deployments/github-actions/` to
+  `.github/workflows/` so GitHub Actions can dispatch them (`gh workflow
+  list` previously showed only CI).
+- The keep-alive workflow's release signal was a local file nothing created,
+  so a Mode A job always ran to its deadline. `release-watch.sh` now polls a
+  nominated issue for a `/release` comment (optionally addressed to a
+  workspace id) as well as the local marker, and has unit tests.
+- The supervisor never restarted a dead tunnel: `Manager.Monitor` only flipped
+  a flag. A tunnel watchdog now restarts the tunnel, republishes the rotated
+  endpoint, and returns READY -> DEGRADED -> READY. Recovery from DEGRADED no
+  longer depends on server health *changing* (a tunnel-only outage previously
+  never cleared).
+- `Manager.Start` no longer blocks up to 7 s on public-IP and Azure IMDS
+  probes; they refresh in the background.
+
+### Added
+
+- `WSMCP_TUNNEL_COMMAND` / `tunnel_command` config to override the tunnel
+  binary, used by the new connectivity tests.
+- Connectivity and supervisor tests covering tunnel start, death detection,
+  restart, URL rotation and DEGRADED recovery.
+
 ## [0.1.0] - 2026-12-01
 
 Initial release.

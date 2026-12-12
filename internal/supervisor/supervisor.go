@@ -36,13 +36,17 @@ type Supervisor struct {
 	state      workspace.State
 	descriptor workspace.Descriptor
 	restarts   int
-	healthOK   bool
+
+	tunnelRestarts     int
+	tunnelBackoffUntil time.Time
+	healthOK           bool
 
 	childMu sync.Mutex
 	child   *exec.Cmd
 
 	lastActivity atomic.Int64 // unix seconds of last MCP request
 	lastHealth   atomic.Int64 // unix seconds of last successful health check
+	tunnelCh     chan struct{}
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -57,6 +61,7 @@ func New(cfg config.Config, log *slog.Logger, store *workspace.Store, selfExe st
 		mgr:        connectivity.NewManager(cfg),
 		selfExe:    selfExe,
 		state:      workspace.StateProvisioning,
+		tunnelCh:   make(chan struct{}, 1),
 		shutdownCh: make(chan struct{}),
 	}
 }
@@ -145,6 +150,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		_ = s.setState(workspace.StateFailed)
 		return fmt.Errorf("connectivity: %w", err)
 	}
+	s.mgr.OnExit(func() { s.requestTunnelCheck() })
 	s.mgr.Monitor(ctx)
 
 	// Fill the descriptor with discovered facts.
@@ -171,9 +177,14 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		_ = s.setState(workspace.StateFailed)
 		return fmt.Errorf("mcp server health: %w", err)
 	}
+	s.mu.Lock()
+	s.healthOK = true
+	s.mu.Unlock()
+	s.lastHealth.Store(time.Now().Unix())
 	if err := s.setState(workspace.StateReady); err != nil {
 		return err
 	}
+	tunnelManaged := s.mgr.Managed()
 
 	// 3) Admin API (health/state/shutdown) on the admin port.
 	adminSrv := s.adminServer()
@@ -185,7 +196,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	go func() { _ = adminSrv.Serve(adminLn) }()
 
 	// 4) Monitoring loops.
-	runErr := s.monitorLoops(ctx)
+	runErr := s.monitorLoops(ctx, tunnelManaged)
 
 	// 5) Shutdown path.
 	_ = s.setState(workspace.StateStopping)
@@ -280,13 +291,15 @@ func (s *Supervisor) stopChild(grace time.Duration) {
 	}
 }
 
-// monitorLoops runs health, expiration, and inactivity checks until a stop is
-// requested.
-func (s *Supervisor) monitorLoops(ctx context.Context) error {
+// monitorLoops runs health, expiration, inactivity, and tunnel checks until a
+// stop is requested.
+func (s *Supervisor) monitorLoops(ctx context.Context, tunnelManaged bool) error {
 	health := time.NewTicker(s.cfg.HealthInterval)
 	defer health.Stop()
 	policy := time.NewTicker(15 * time.Second)
 	defer policy.Stop()
+	tunnel := time.NewTicker(s.cfg.HealthInterval)
+	defer tunnel.Stop()
 
 	for {
 		select {
@@ -298,8 +311,83 @@ func (s *Supervisor) monitorLoops(ctx context.Context) error {
 			s.checkHealth(ctx)
 		case <-policy.C:
 			s.enforcePolicies()
+		case <-tunnel.C:
+			s.watchTunnel(ctx, tunnelManaged)
+		case <-s.tunnelCh:
+			s.watchTunnel(ctx, tunnelManaged)
 		}
 	}
+}
+
+// requestTunnelCheck wakes the monitor loop to restart a dead tunnel. It is
+// called from the tunnel exit callback, so it must not block.
+func (s *Supervisor) requestTunnelCheck() {
+	select {
+	case s.tunnelCh <- struct{}{}:
+	default:
+	}
+}
+
+// watchTunnel restarts a dead tunnel process. Without this, a cloudflared
+// crash leaves the workspace advertised at an endpoint nothing answers on.
+func (s *Supervisor) watchTunnel(ctx context.Context, managed bool) {
+	if !managed || ctx.Err() != nil || s.ShutdownRequested() {
+		return
+	}
+	if s.mgr.Status().Running {
+		return
+	}
+	// Clear any queued wakeup: it was caused by the death we are about to
+	// handle, and consuming it after the restart would trigger another one.
+	select {
+	case <-s.tunnelCh:
+	default:
+	}
+	s.mu.Lock()
+	if s.tunnelBackoffUntil.After(time.Now()) {
+		s.mu.Unlock()
+		return
+	}
+	s.tunnelRestarts++
+	attempt := s.tunnelRestarts
+	s.mu.Unlock()
+	s.log.Warn("tunnel is down; restarting", "attempt", attempt)
+
+	// Reconcile the lifecycle state so observers do not see READY while the
+	// advertised endpoint is unreachable.
+	s.mu.Lock()
+	state := s.state
+	s.mu.Unlock()
+	if state == workspace.StateReady {
+		_ = s.setState(workspace.StateDegraded)
+	}
+
+	if err := s.mgr.Restart(ctx); err != nil {
+		s.log.Error("tunnel restart failed", "err", err)
+		// Back off so a persistently failing backend (bad binary, no network)
+		// is retried once per HealthInterval instead of spinning.
+		s.mu.Lock()
+		s.tunnelBackoffUntil = time.Now().Add(s.cfg.HealthInterval)
+		s.mu.Unlock()
+		return
+	}
+	// Restart cleared whatever death wakeup was pending; clear again in case
+	// the exit callback fired while we were restarting.
+	select {
+	case <-s.tunnelCh:
+	default:
+	}
+	// Watch the replacement process too; the old monitor goroutine already
+	// fired this watchdog and will not fire again.
+	s.mgr.Monitor(ctx)
+	// Publish the new endpoint: quick tunnels rotate their URL on restart.
+	status := s.mgr.Status()
+	s.mu.Lock()
+	s.descriptor.MCPEndpoint = status.Endpoint
+	s.tunnelBackoffUntil = time.Time{}
+	s.mu.Unlock()
+	_ = s.persist()
+	s.log.Info("tunnel restarted", "endpoint", status.Endpoint)
 }
 
 // checkHealth probes the child's health endpoint and drives READY/DEGRADED.
@@ -313,15 +401,18 @@ func (s *Supervisor) checkHealth(ctx context.Context) {
 
 	s.mu.Lock()
 	healthy := err == nil && resp.StatusCode == http.StatusOK
-	was := s.healthOK
 	s.healthOK = healthy
 	state := s.state
 	s.mu.Unlock()
 
 	if healthy {
 		s.lastHealth.Store(time.Now().Unix())
-		if !was && state == workspace.StateDegraded {
-			s.log.Info("health recovered; returning to READY")
+		// Recovery from DEGRADED requires both the server and the tunnel up;
+		// the degradation may have come from either. This must not depend on
+		// whether server health *changed*, or a tunnel-only outage would never
+		// clear.
+		if state == workspace.StateDegraded && s.mgr.Status().Running {
+			s.log.Info("server and tunnel healthy; returning to READY")
 			if err := s.setState(workspace.StateReady); err != nil {
 				s.log.Error("state transition failed", "err", err)
 			}

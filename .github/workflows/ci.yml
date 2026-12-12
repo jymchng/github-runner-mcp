@@ -35,6 +35,9 @@ jobs:
       - name: unit + integration tests
         run: go test -race -count=1 ./...
 
+      - name: release-watch script tests
+        run: ./deployments/scripts/release-watch_test.sh
+
       - name: end-to-end tests
         run: go test -tags=e2e -count=1 ./tests/e2e/
 
@@ -47,8 +50,9 @@ jobs:
           WSMCP_TUNNEL=none \
           WSMCP_LISTEN_ADDR=127.0.0.1:18080 \
           nohup ./bin/workspace-mcp serve > "$RUNNER_TEMP/serve.log" 2>&1 &
-          for i in $(seq 1 50); do
-            curl -fsS http://127.0.0.1:18080/healthz && break || sleep 0.2
+          for _ in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:18080/healthz > /dev/null 2>&1; then break; fi
+            sleep 0.2
           done
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/mcp)
           test "$code" = "401" || { echo "expected 401 without token, got $code"; exit 1; }

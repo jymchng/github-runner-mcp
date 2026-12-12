@@ -2,7 +2,7 @@
 
 Project: `github-runner-mcp` v0.1.0
 Status: final (research-based; live experiments delegated to the harness in
-`deployments/github-actions/verify-runner-lifecycle.yml` — see §8).
+`.github/workflows/verify-runner-lifecycle.yml` — see §8).
 
 Every claim in this document is backed by an official GitHub / MCP / Cloudflare
 documentation page, an authoritative repository, or a maintainer-adjacent
@@ -195,7 +195,8 @@ built from patterns that the community already uses for interactive debugging:
    committed to a branch, an issue comment, or a `workflow_dispatch`
    payload) before continuing. tmate's `continue` file is a local special case;
    remote release is implemented in this project via the GitHub API (checked
-   every 15 s) so the workspace can be released from anywhere.
+   every 15 s, `deployments/scripts/release-watch.sh`) so the workspace can be
+   released from anywhere by commenting `/release` on a nominated issue.
 3. **Environment approval gates (true workflow pause).** A job targeted at a
    deployment environment with required reviewers blocks **before starting**
    for up to 30 days ([Actions limits](https://docs.github.com/en/actions/reference/limits),
@@ -297,7 +298,7 @@ Per the project decision, lifecycle claims were verified **from official
 documentation and authoritative sources only**. To close the remaining
 gap between documentation and observed behavior on a live runner, the harness
 workflow
-`deployments/github-actions/verify-runner-lifecycle.yml`
+`.github/workflows/verify-runner-lifecycle.yml`
 exercises and records, on every dispatch:
 
 - whether a `nohup`/`setsid`-detached process is visible across steps and

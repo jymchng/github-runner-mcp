@@ -45,6 +45,15 @@ type Manager struct {
 	note       string
 	addresses  networking.AddressGroups
 	imds       *networking.IMDSInfo
+	watch      func() // invoked when the watched tunnel process exits
+}
+
+// OnExit registers a callback invoked after the tunnel process exits. The
+// callback runs on the monitor goroutine and must not block.
+func (m *Manager) OnExit(fn func()) {
+	m.mu.Lock()
+	m.watch = fn
+	m.mu.Unlock()
 }
 
 // NewManager builds a Manager for cfg.
@@ -55,8 +64,13 @@ func NewManager(cfg config.Config) *Manager {
 // Start brings up the configured backend and blocks until an endpoint is
 // published or the timeout expires. For TunnelNone it records local addresses
 // only.
+//
+// Local interface addresses are collected synchronously (fast); the public-IP
+// and Azure IMDS probes involve network round-trips and are refreshed in the
+// background, so they never delay a tunnel start or restart.
 func (m *Manager) Start(ctx context.Context) error {
-	m.collectAddresses(ctx)
+	m.collectLocalAddresses()
+	m.refreshExternalAddresses(ctx)
 
 	switch m.cfg.Tunnel {
 	case config.TunnelNone:
@@ -64,6 +78,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.setEndpoint(fmt.Sprintf("http://%s/mcp", m.cfg.ListenAddr))
 		return nil
 	case config.TunnelDirect:
+		m.mu.Lock()
 		ip := ""
 		if len(m.addresses.PrivateIPv4) > 0 {
 			ip = m.addresses.PrivateIPv4[0]
@@ -71,6 +86,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		if m.addresses.PublicIPv4 != "" {
 			ip = m.addresses.PublicIPv4
 		}
+		m.mu.Unlock()
 		if ip == "" {
 			return fmt.Errorf("direct backend: no usable IP address found")
 		}
@@ -86,21 +102,41 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 }
 
-// collectAddresses refreshes IP discovery data.
-func (m *Manager) collectAddresses(ctx context.Context) {
+// collectLocalAddresses records the machine's interface addresses (no I/O).
+func (m *Manager) collectLocalAddresses() {
 	groups := networking.PrivateAddresses()
-	pub := networking.PublicAddresses(ctx, 5*time.Second)
-	groups.PublicIPv4 = pub.PublicIPv4
-	groups.PublicIPv6 = pub.PublicIPv6
-	// Hosted runners are Azure VMs; probe IMDS briefly to label the runner.
-	if info, err := networking.ProbeAzureIMDS(ctx, 2*time.Second); err == nil {
-		m.mu.Lock()
-		m.imds = info
-		m.mu.Unlock()
-	}
 	m.mu.Lock()
+	groups.PublicIPv4 = m.addresses.PublicIPv4
+	groups.PublicIPv6 = m.addresses.PublicIPv6
 	m.addresses = groups
 	m.mu.Unlock()
+}
+
+// refreshExternalAddresses discovers the public egress IP and probes Azure
+// IMDS in the background, publishing them when the probes finish.
+func (m *Manager) refreshExternalAddresses(ctx context.Context) {
+	go func() {
+		pub := networking.PublicAddresses(ctx, 5*time.Second)
+		var imds *networking.IMDSInfo
+		if info, err := networking.ProbeAzureIMDS(ctx, 2*time.Second); err == nil {
+			imds = info
+		}
+		m.mu.Lock()
+		m.addresses.PublicIPv4 = pub.PublicIPv4
+		m.addresses.PublicIPv6 = pub.PublicIPv6
+		if imds != nil {
+			m.imds = imds
+		}
+		m.mu.Unlock()
+	}()
+}
+
+// tunnelBin resolves the tunnel binary for the command-based backends.
+func (m *Manager) tunnelBin(def string) string {
+	if m.cfg.TunnelCommand != "" {
+		return m.cfg.TunnelCommand
+	}
+	return def
 }
 
 // runCommandTunnel starts cloudflared/ngrok and parses the public URL from its
@@ -112,22 +148,20 @@ func (m *Manager) runCommandTunnel(ctx context.Context) error {
 	case config.TunnelCloudflared:
 		args := []string{"tunnel", "--url", "http://" + m.cfg.ListenAddr, "--no-autoupdate"}
 		args = append(args, m.cfg.TunnelExtra...)
-		cmd = exec.CommandContext(ctx, "cloudflared", args...)
+		cmd = exec.CommandContext(ctx, m.tunnelBin("cloudflared"), args...)
 		urlRe = trycloudflareURL
 	case config.TunnelNgrok:
 		args := []string{"http", m.cfg.ListenAddr}
 		if m.cfg.TunnelToken != "" {
-			args = append([]string{"config", "add-authtoken", m.cfg.TunnelToken}, []string{}...)
-			// Two-phase: configure then start. Simpler: pass token via env is
-			// not supported by ngrok v3; run config first.
-			cfg := exec.Command("ngrok", "config", "add-authtoken", m.cfg.TunnelToken)
+			// ngrok v3 takes the authtoken via its config file; run config
+			// first (best effort - it may already be configured).
+			cfg := exec.Command(m.tunnelBin("ngrok"), "config", "add-authtoken", m.cfg.TunnelToken)
 			cfg.Stdout = nil
 			cfg.Stderr = nil
-			_ = cfg.Run() // best effort; ngrok may already be configured
-			args = []string{"http", m.cfg.ListenAddr}
+			_ = cfg.Run()
 		}
 		args = append(args, m.cfg.TunnelExtra...)
-		cmd = exec.CommandContext(ctx, "ngrok", args...)
+		cmd = exec.CommandContext(ctx, m.tunnelBin("ngrok"), args...)
 		urlRe = ngrokURL
 	}
 
@@ -207,31 +241,73 @@ func (m *Manager) runTailscale(ctx context.Context) error {
 	return nil
 }
 
+// Managed reports whether the backend runs a child process the supervisor can
+// restart (command tunnels). The none/direct/tailscale backends have no
+// supervised process to watch.
+func (m *Manager) Managed() bool {
+	switch m.cfg.Tunnel {
+	case config.TunnelCloudflared, config.TunnelNgrok:
+		return true
+	default:
+		return false
+	}
+}
+
+// Restart stops the current tunnel process (if any) and starts a new one,
+// replacing the published endpoint. The caller must be a supervised backend
+// (Managed reports true). Restart is not safe to call concurrently with
+// another Restart.
+func (m *Manager) Restart(ctx context.Context) error {
+	m.Stop()
+	// Give the OS a moment to reap the old process before the new one binds
+	// the same local target and prints a fresh URL.
+	time.Sleep(250 * time.Millisecond)
+	m.mu.Lock()
+	m.cmd = nil
+	m.running = false
+	m.endpoint = ""
+	m.mu.Unlock()
+	return m.Start(ctx)
+}
+
 // Monitor watches the tunnel process; when cloudflared dies it marks the
-// status not-running (the supervisor reacts by restarting the workspace
-// server stack or going DEGRADED).
+// status not-running, which the supervisor's tunnel watchdog turns into a
+// restart. Call it again after Restart to watch the new process.
 func (m *Manager) Monitor(ctx context.Context) {
+	m.mu.Lock()
+	cmd := m.cmd
+	m.mu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
 	go func() {
-		m.mu.Lock()
-		cmd := m.cmd
-		m.mu.Unlock()
-		if cmd == nil || cmd.Process == nil {
-			return
-		}
 		err := cmd.Wait()
 		m.mu.Lock()
-		m.running = false
-		if err != nil && ctx.Err() == nil {
-			m.note = fmt.Sprintf("tunnel exited: %v", err)
+		// Only clear Running if this is still the current process: a restart
+		// may have replaced cmd while Wait was pending.
+		if m.cmd == cmd {
+			m.running = false
+			if err != nil && ctx.Err() == nil {
+				m.note = fmt.Sprintf("tunnel exited: %v", err)
+			}
 		}
+		// Read the callback at exit time, not capture time: OnExit may be
+		// registered after Monitor (the supervisor does exactly that).
+		watch := m.watch
 		m.mu.Unlock()
+		if watch != nil {
+			watch()
+		}
 	}()
 }
 
-// Stop terminates the tunnel process.
+// Stop terminates the tunnel process and stops tracking it, so the exit
+// callback does not treat this deliberate stop as a tunnel crash.
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	cmd := m.cmd
+	m.cmd = nil
+	m.running = false
 	m.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()

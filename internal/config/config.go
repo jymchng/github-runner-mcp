@@ -77,6 +77,11 @@ type Config struct {
 	TunnelExtra []string      `json:"tunnel_extra,omitempty"`
 	PublicPort  int           `json:"public_port"` // used by the direct backend
 
+	// TunnelCommand overrides the tunnel binary path for the command-based
+	// backends (cloudflared/ngrok). Empty means resolve from PATH. It exists
+	// so deployments (and tests) can pin or stub the tunnel binary.
+	TunnelCommand string `json:"tunnel_command,omitempty"`
+
 	// Supervision
 	RestartBackoff    time.Duration `json:"restart_backoff"`
 	RestartMaxBackoff time.Duration `json:"restart_max_backoff"`
@@ -143,6 +148,19 @@ func (c Config) Validate() error {
 	}
 	if c.MaxFileSize <= 0 || c.MaxOutputSize <= 0 {
 		return errors.New("config: size limits must be positive")
+	}
+	// Timers must be positive: a zero or negative ticker panics in the
+	// supervisor's monitor loop.
+	for name, d := range map[string]time.Duration{
+		"health_interval":     c.HealthInterval,
+		"restart_backoff":     c.RestartBackoff,
+		"restart_max_backoff": c.RestartMaxBackoff,
+		"session_timeout":     c.SessionTimeout,
+		"request_timeout":     c.RequestTimeout,
+	} {
+		if d <= 0 {
+			return fmt.Errorf("config: %s must be positive", name)
+		}
 	}
 	return nil
 }
@@ -211,6 +229,9 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("WSMCP_TUNNEL_TOKEN"); v != "" {
 		cfg.TunnelToken = v
 	}
+	if v := os.Getenv("WSMCP_TUNNEL_COMMAND"); v != "" {
+		cfg.TunnelCommand = v
+	}
 	if v := os.Getenv("WSMCP_LOG_LEVEL"); v != "" {
 		cfg.LogLevel = v
 	}
@@ -235,6 +256,41 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("WSMCP_INACTIVITY_TIMEOUT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			cfg.InactivityTTL = d
+		}
+	}
+	if v := os.Getenv("WSMCP_HEALTH_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.HealthInterval = d
+		}
+	}
+	if v := os.Getenv("WSMCP_RESTART_BACKOFF"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.RestartBackoff = d
+		}
+	}
+	if v := os.Getenv("WSMCP_SESSION_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.SessionTimeout = d
+		}
+	}
+	if v := os.Getenv("WSMCP_MAX_OUTPUT_SIZE"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			cfg.MaxOutputSize = n
+		}
+	}
+	if v := os.Getenv("WSMCP_MAX_PROCESSES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MaxProcesses = n
+		}
+	}
+	if v := os.Getenv("WSMCP_DESTROY_ON_STOP"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.DestroyOnStop = b
+		}
+	}
+	if v := os.Getenv("WSMCP_PUBLIC_PORT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.PublicPort = n
 		}
 	}
 }

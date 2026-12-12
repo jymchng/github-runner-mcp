@@ -7,13 +7,14 @@ how long the workspace lives. See `docs/research.md` for the evidence and
 
 | Mode | Workflow | Runner | Lifetime | Persistence after job end |
 | --- | --- | --- | --- | --- |
-| A | `deployments/github-actions/workspace-hosted-keepalive.yml` | `ubuntu-latest` | <= 6 h (GitHub hard limit) | **no** (VM destroyed) |
-| B | `deployments/github-actions/workspace-selfhosted-persistent.yml` | persistent self-hosted | policy-driven (`expires_after`) | **yes** |
-| C | `deployments/github-actions/workspace-selfhosted-ephemeral.yml` | `--ephemeral` self-hosted | policy-driven | **yes** (supervisor outlives runner) |
+| A | `.github/workflows/workspace-hosted-keepalive.yml` | `ubuntu-latest` | <= 6 h (GitHub hard limit) | **no** (VM destroyed) |
+| B | `.github/workflows/workspace-selfhosted-persistent.yml` | persistent self-hosted | policy-driven (`expires_after`) | **yes** |
+| C | `.github/workflows/workspace-selfhosted-ephemeral.yml` | `--ephemeral` self-hosted | policy-driven | **yes** (supervisor outlives runner) |
 
-Copy the workflow files into `.github/workflows/` of the repository you want
-to provision workspaces from, then dispatch them (*Actions -> workflow ->
-Run workflow*).
+The workflows live in `.github/workflows/`, so they are dispatchable from
+*Actions -> workflow -> Run workflow* (or `gh workflow run <name>`). To use
+them in another repository, copy the files into that repository's
+`.github/workflows/`.
 
 ## 0. Configuration Reference
 
@@ -54,9 +55,10 @@ What the workflow does, step by step:
 4. Health-checks the server, then writes the workspace descriptor (endpoint,
    IPs, runner type) into the **job log** and **`$GITHUB_STEP_SUMMARY`** — the
    endpoint is not a secret; the token never appears.
-5. **Pauses**: the keep-alive step polls every 15 s for a release marker or
-   the deadline (input `max_minutes`, capped by the platform at 360). While
-   paused, the MCP endpoint is fully usable.
+5. **Pauses**: the keep-alive step runs `deployments/scripts/release-watch.sh`,
+   which polls every 15 s for a release signal or the deadline (input
+   `max_minutes`, capped by the platform at 360). While paused, the MCP
+   endpoint is fully usable.
 6. On release/timeout, the supervisor is shut down through the admin API.
 
 **Limitations (research.md section 2)**: the workspace dies with the job —
@@ -64,15 +66,23 @@ workflow cancellation, the 6-hour job limit, or a runner failure all destroy
 it. Nothing can be detached to survive on GitHub-hosted runners. Do not use
 Mode A for anything that must outlive a single session.
 
-To release the workspace from outside, touch the release file via any runner
-access path (SSH through tmate/Tailscale), or simply wait for the deadline.
-A remote-release variant can poll a GitHub issue comment; the marker-file
-mechanism keeps the workflow dependency-free.
+To release the workspace early, comment on the issue named by the
+`release_issue` input (the job needs `issues: read`; it is granted in the
+workflow):
+
+    /release                    # release whatever is serving on this job
+    /release ws-hosted-<runid>  # release only that workspace
+
+The comment must be posted *after* the pause step started; `release-watch.sh`
+passes `since=` so old comments never release a new session. On a host you can
+also touch `$WS_ROOT/.release-requested`, which is what the script checks
+first. Without `release_issue` or the marker, the job serves until
+`max_minutes` elapses.
 
 ## 2. Mode B — Persistent self-hosted runner
 
 Requirements: a self-hosted runner registered to your repository with the
-`workspace-capable` label, Go 1.25+ (or a prebuilt binary placed at
+`workspace-capable` label, Go 1.27+ (or a prebuilt binary placed at
 `~/bin/workspace-mcp`), and outbound 443.
 
 The workflow builds the binary, writes the config, and installs the supervisor

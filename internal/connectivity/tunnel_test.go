@@ -1,0 +1,186 @@
+package connectivity
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github-runner-mcp/internal/config"
+)
+
+// fakeTunnel writes a shell script that prints a quick-tunnel URL, then either
+// sleeps (normal tunnel) or exits (dying tunnel). Each start prints a unique
+// URL when $TUNNEL_COUNTER is used as a suffix.
+func fakeTunnel(t *testing.T, dir, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, "fake-cloudflared")
+	script := "#!/bin/sh\n" + body + "\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func testConfig(t *testing.T, bin string) config.Config {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Tunnel = config.TunnelCloudflared
+	cfg.TunnelCommand = bin
+	cfg.ListenAddr = "127.0.0.1:1" // never dialed by the fake
+	cfg.WorkspaceRoot = t.TempDir()
+	return cfg
+}
+
+func TestStartPublishesQuickTunnelURL(t *testing.T) {
+	dir := t.TempDir()
+	// Long-lived tunnel: the test asserts the endpoint is published while the
+	// process is alive. Under -race the interpreter is slow to start, so the
+	// fake must outlive the assertions.
+	bin := fakeTunnel(t, dir, `echo "INF |  https://alpha-beta.trycloudflare.com  |" ; sleep 60`)
+	m := NewManager(testConfig(t, bin))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer m.Stop()
+
+	st := m.Status()
+	if !st.Running {
+		t.Errorf("Running = false, want true")
+	}
+	if st.Endpoint != "https://alpha-beta.trycloudflare.com" {
+		t.Errorf("Endpoint = %q", st.Endpoint)
+	}
+	if !m.Managed() {
+		t.Errorf("Managed() = false for cloudflared")
+	}
+}
+
+func TestMonitorDetectsDeath(t *testing.T) {
+	dir := t.TempDir()
+	bin := fakeTunnel(t, dir, `echo "https://dying-one.trycloudflare.com"; sleep 0.2`)
+	m := NewManager(testConfig(t, bin))
+	ctx := context.Background()
+
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	fired := make(chan struct{}, 1)
+	m.OnExit(func() { fired <- struct{}{} })
+	m.Monitor(ctx)
+
+	select {
+	case <-fired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("exit callback never fired")
+	}
+	waitFor(t, "running=false after death", func() bool { return !m.Status().Running })
+}
+
+func TestRestartPublishesNewEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "count")
+	bin := fakeTunnel(t, dir, `
+n=$(cat "`+counter+`" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "`+counter+`"
+echo "https://tunnel-${n}.trycloudflare.com"
+sleep 30`)
+
+	m := NewManager(testConfig(t, bin))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	first := m.Status().Endpoint
+	if first != "https://tunnel-1.trycloudflare.com" {
+		t.Fatalf("first endpoint = %q", first)
+	}
+
+	if err := m.Restart(ctx); err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	defer m.Stop()
+	second := m.Status().Endpoint
+	if second != "https://tunnel-2.trycloudflare.com" {
+		t.Fatalf("second endpoint = %q, want tunnel-2", second)
+	}
+	if !m.Status().Running {
+		t.Errorf("Running = false after restart")
+	}
+}
+
+func TestRestartKeepsMonitorOnNewProcess(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "count")
+	// Exits quickly so the exit callback fires for the replacement process.
+	bin := fakeTunnel(t, dir, `
+n=$(cat "`+counter+`" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "`+counter+`"
+echo "https://short-${n}.trycloudflare.com"
+sleep 0.3`)
+
+	cfg := testConfig(t, bin)
+	cfg.TunnelCommand = bin
+	m := NewManager(cfg)
+	ctx := context.Background()
+
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	fired := make(chan struct{}, 4)
+	m.OnExit(func() { fired <- struct{}{} })
+	m.Monitor(ctx)
+	<-fired // original process exits
+
+	if err := m.Restart(ctx); err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	m.Monitor(ctx) // re-arm for the new process
+
+	select {
+	case <-fired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("replacement tunnel exit was not detected")
+	}
+	if strings.Contains(m.Status().Endpoint, "short-0") {
+		t.Errorf("endpoint not updated on restart: %q", m.Status().Endpoint)
+	}
+}
+
+func TestManagedBackends(t *testing.T) {
+	cases := map[config.TunnelBackend]bool{
+		config.TunnelCloudflared: true,
+		config.TunnelNgrok:       true,
+		config.TunnelNone:        false,
+		config.TunnelDirect:      false,
+		config.TunnelTailscale:   false,
+	}
+	for backend, want := range cases {
+		cfg := config.Defaults()
+		cfg.Tunnel = backend
+		if got := NewManager(cfg).Managed(); got != want {
+			t.Errorf("Managed(%s) = %v, want %v", backend, got, want)
+		}
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", what)
+}

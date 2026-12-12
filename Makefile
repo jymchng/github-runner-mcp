@@ -4,7 +4,7 @@ OUT := bin/$(BIN)
 LDFLAGS := -s -w -X main.version=v$(VERSION)
 GO ?= go
 
-.PHONY: build test test-unit test-e2e vet fmt fmt-check zip docker clean
+.PHONY: build test test-unit test-e2e test-scripts vet fmt fmt-check zip docker clean
 
 build:
 	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(OUT) ./cmd/workspace-mcp
@@ -19,10 +19,13 @@ vet:
 	$(GO) vet ./...
 	$(GO) vet -tags=e2e ./...
 
-test: test-unit
+test: test-unit test-scripts
 
 test-unit:
 	$(GO) test ./...
+
+test-scripts:
+	./deployments/scripts/release-watch_test.sh
 
 test-e2e:
 	$(GO) test -tags=e2e -v ./tests/e2e/
